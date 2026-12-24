@@ -3,7 +3,6 @@ name: build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -17,7 +16,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     permissions:
-      contents: write   # 태그를 올렸을 때 릴리스를 만들기 위해
+      contents: write   # 새 버전이면 릴리스를 만들기 위해
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -85,11 +84,15 @@ jobs:
             dist/SkydiveWakeKo-Setup.exe
             dist/SHA256SUMS.txt
 
-      - name: 릴리스
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: 새 버전이면 릴리스
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/SkydiveWakeKo-Setup.exe dist/SHA256SUMS.txt `
-            --title "Skydive 한국어 호출 $env:GITHUB_REF_NAME" --notes-file .github/release-notes.md
+          $tag = "v" + (python -c "import skydive_wake_ko; print(skydive_wake_ko.__version__)")
+          $released = gh release list --json tagName --jq ".[].tagName"
+          if ($LASTEXITCODE) { exit 1 }
+          if ($released -contains $tag) { "$tag 은 이미 공개됨"; exit 0 }
+          gh release create $tag dist/SkydiveWakeKo-Setup.exe dist/SHA256SUMS.txt `
+            --target $env:GITHUB_SHA --title "Skydive 한국어 호출 $tag" --notes-file .github/release-notes.md
