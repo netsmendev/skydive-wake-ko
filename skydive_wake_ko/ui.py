@@ -21,6 +21,11 @@ CLOSE_CHOICES = {"닫지 않음": 0, "30초": 30, "1분": 60, "2분": 120, "5분
 ENROLL_COUNT = 3
 
 
+def scaled(widget: tk.Misc, size: int) -> int:
+    """화면 배율(100%, 150% 등)에 맞춘 픽셀 수"""
+    return round(size * widget.winfo_fpixels("1i") / 96)
+
+
 def tray_image(state: str, size: int = 64):
     """파랑: 대기 / 초록: Skydive 사용 중 / 회색: 멈춤 / 빨강: 문제"""
     from PIL import Image, ImageDraw
@@ -70,7 +75,7 @@ class SettingsWindow:
 
         def hint(var_or_text, r: int):
             kw = {"textvariable": var_or_text} if isinstance(var_or_text, tk.Variable) else {"text": var_or_text}
-            w = ttk.Label(f, style="Hint.TLabel", wraplength=400, justify="left", **kw)
+            w = ttk.Label(f, style="Hint.TLabel", wraplength=scaled(win, 400), justify="left", **kw)
             w.grid(row=r, column=1, columnspan=2, sticky="w", pady=(0, 6))
             return w
 
@@ -117,8 +122,8 @@ class SettingsWindow:
         self.auto_close = tk.StringVar(win, current)
         ttk.Combobox(f, textvariable=self.auto_close, values=list(self.close_choices), state="readonly",
                      width=12).grid(row=r, column=1, sticky="w", pady=6)
-        hint("Skydive는 듣고만 있어도 사용량이 줄어듭니다. 다만 오래 걸리는 작업 중에도 "
-             "이 시간이 지나면 닫히니, 긴 작업을 시킬 때는 넉넉하게 잡으세요.", next(row))
+        hint("Skydive는 듣고만 있어도 사용량이 줄어듭니다. 작업 중에도 이 시간이 지나면 "
+             "닫히니, 긴 작업을 시킬 때는 넉넉하게 잡으세요.", next(row))
 
         # 마이크
         r = next(row)
@@ -130,7 +135,10 @@ class SettingsWindow:
         ttk.Combobox(f, textvariable=self.mic, values=mics, state="readonly").grid(
             row=r, column=1, columnspan=2, sticky="ew", pady=6)
 
-        # 고급: 단축키
+        # 자주 바꾸지 않는 것은 따로 둔다. 화면 배율이 큰 노트북에서도 저장 버튼이 보여야 한다
+        f = ttk.Frame(tabs, padding=16)
+        f.columnconfigure(1, weight=1)
+        tabs.add(f, text="  기타  ")
         r = next(row)
         label("여는 단축키", r)
         self.open_key = tk.StringVar(win, cfg.open_hotkey)
@@ -159,7 +167,7 @@ class SettingsWindow:
         ttk.Label(test, text="지금 말해 보세요", style="Head.TLabel").pack(anchor="w")
         self.last_heard: list[str] = []
         self.heard = tk.StringVar(win)
-        self.result = ttk.Label(test, textvariable=self.heard, wraplength=540, justify="left")
+        self.result = ttk.Label(test, textvariable=self.heard, wraplength=scaled(win, 540), justify="left")
         self.result.pack(anchor="w", pady=(6, 2))
         ttk.Label(test, text="이 창이 열려 있는 동안에는 결과만 보여주고 실제로 실행하지 않습니다.",
                   style="Hint.TLabel").pack(anchor="w")
@@ -257,21 +265,23 @@ class SettingsWindow:
         from .skydive import parse_hotkey
 
         phrase, stop = self.phrase.get().strip(), self.stop.get().strip()
+        tab = 0
         problem = phrase_problem(phrase) or (stop and phrase_problem(stop) and
                                              "닫는 말: " + phrase_problem(stop))
         if not problem and stop and best_score([stop], phrase) >= 0.77:
             problem = "호출어와 닫는 말이 너무 비슷합니다. 다르게 정해 주세요."
-        try:
-            if not parse_hotkey(self.open_key.get()):
-                problem = problem or "여는 단축키를 적어 주세요."
-            parse_hotkey(self.voice_key.get())
-        except ValueError as exc:
-            problem = problem or f"단축키에 {exc}"
         if not problem:
-            problem = self.commands.problem(phrase, stop)
-            if problem:
-                self.tabs.select(1)
+            problem, tab = self.commands.problem(phrase, stop), 1
+        if not problem:
+            tab = 2
+            try:
+                if not parse_hotkey(self.open_key.get()):
+                    problem = "여는 단축키를 적어 주세요."
+                parse_hotkey(self.voice_key.get())
+            except ValueError as exc:
+                problem = f"단축키를 확인해 주세요. {exc}"
         if problem:
+            self.tabs.select(tab)
             messagebox.showwarning(APP_NAME, problem, parent=self.win)
             return
         cfg = self.app.cfg
@@ -307,18 +317,18 @@ class CommandTab:
         self.name = tk.StringVar(f, cfg.called)
         ttk.Entry(f, textvariable=self.name, width=20, font=("맑은 고딕", 11)).grid(row=1, column=1, sticky="w")
         self.example = tk.StringVar(f)
-        ttk.Label(f, textvariable=self.example, style="Hint.TLabel", wraplength=500, justify="left").grid(
+        ttk.Label(f, textvariable=self.example, style="Hint.TLabel", wraplength=scaled(f, 500), justify="left").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(2, 10))
 
         box = ttk.Frame(f)
         box.grid(row=3, column=0, columnspan=3, sticky="nsew")
         box.columnconfigure(0, weight=1)
         box.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(box, columns=("say", "do"), show="headings", height=14, selectmode="browse")
+        self.tree = ttk.Treeview(box, columns=("say", "do"), show="headings", height=9, selectmode="browse")
         self.tree.heading("say", text="말", anchor="w")
         self.tree.heading("do", text="하는 일", anchor="w")
-        self.tree.column("say", width=210)
-        self.tree.column("do", width=290)
+        self.tree.column("say", width=scaled(f, 210))
+        self.tree.column("do", width=scaled(f, 290))
         self.tree.grid(row=0, column=0, sticky="nsew")
         bar = ttk.Scrollbar(box, command=self.tree.yview)
         bar.grid(row=0, column=1, sticky="ns")
@@ -442,7 +452,7 @@ class CommandDialog:
             self.values[now.kind].set(now.value)
         self.area = ttk.Frame(f)
         self.area.grid(row=2, column=1, columnspan=2, sticky="ew", pady=6)
-        self.note = ttk.Label(f, style="Hint.TLabel", wraplength=330, justify="left")
+        self.note = ttk.Label(f, style="Hint.TLabel", wraplength=scaled(win, 330), justify="left")
         self.note.grid(row=3, column=1, columnspan=2, sticky="w")
         row = ttk.Frame(f)
         row.grid(row=4, column=0, columnspan=3, sticky="e", pady=(14, 0))

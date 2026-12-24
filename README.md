@@ -9,6 +9,11 @@
 
 *A free, unofficial Windows tray app that opens ChatGPT Skydive with a custom **Korean** wake phrase and runs keyboard shortcuts by voice. Speech recognition runs entirely on your PC.*
 
+<p>
+  <img src="https://github.com/netsmendev/skydive-wake-ko/releases/latest/download/1_wake.png" width="48%" alt="호출어 설정 화면">
+  <img src="https://github.com/netsmendev/skydive-wake-ko/releases/latest/download/2_commands.png" width="48%" alt="음성 명령 설정 화면">
+</p>
+
 ## 할 수 있는 일
 
 - **호출어를 마음대로 정하기**: 한글 세 글자 이상이면 됩니다. 영어는 소리 나는 대로 적습니다(예: 헤이 스카이).
@@ -79,7 +84,7 @@ Skydive는 높은 권한으로 실행돼서, 일반 프로그램이 보낸 "마�
 | 불러도 안 켜짐 | 설정에서 "들린 말"을 확인하고, 목소리를 등록하거나 민감도를 "느슨"으로 바꿉니다. |
 | 자꾸 잘못 켜짐 | 민감도를 "엄격"으로 바꾸거나 더 긴 호출어로 정합니다. |
 | 명령이 실행되지 않음 | 설정 창에서 말해 보고 무엇으로 들리는지 확인합니다. 짧은 명령은 더 길게 바꾸면 잘 들립니다. |
-| 열리지만 마이크가 안 켜짐 | 관리자 권한으로 실행했는지 봅니다. Skydive 단축키를 바꿨다면 설정의 단축키도 맞춥니다. |
+| 열리지만 마이크가 안 켜짐 | 관리자 권한으로 실행했는지 봅니다. Skydive 단축키를 바꿨다면 설정의 **기타** 탭도 맞춥니다. |
 | 작업 중에 닫힘 | "말이 없으면 닫기"를 늘리거나 "닫지 않음"으로 바꿉니다. |
 | 마이크를 쓸 수 없다고 나옴 | 윈도우 설정 > 개인 정보 > 마이크에서 데스크톱 앱의 사용을 켭니다. |
 

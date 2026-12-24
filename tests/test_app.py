@@ -29,10 +29,18 @@ def app(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mod, "input_devices", lambda: ["마이크 A"])
     monkeypatch.setattr(mod.skydive, "autostart_enabled", lambda: False)
-    try:
-        a = mod.App(config.Config(wake_phrase="코비야 일하자", stop_phrase="이제 그만하자", sound=False), tray=False)
-    except tk.TclError:
-        pytest.skip("화면 없음")
+    cfg = config.Config(wake_phrase="코비야 일하자", stop_phrase="이제 그만하자", sound=False)
+    for attempt in range(5):
+        try:
+            a = mod.App(cfg, tray=False)
+            break
+        except tk.TclError:
+            # 윈도우에서는 창을 연달아 만들 때 가끔 실패하므로 다시 해 본다
+            if sys.platform != "win32":
+                pytest.skip("화면 없음")
+            if attempt == 4:
+                raise
+            time.sleep(1)
     a.mic_state = "ready"
     yield a
     a.root.destroy()
@@ -149,6 +157,18 @@ def test_command_dialog(app, monkeypatch, tmp_path):
     assert saved.command_name == "비서야" and saved.commands[count].say == "새 탭 만들어"
 
 
+@pytest.mark.parametrize("percent", [100, 150])
+def test_settings_fit_on_small_laptop(app, percent):
+    """1920x1080에 배율 150%면 쓸 수 있는 높이가 약 670이다. 제목 줄을 빼고도 저장 버튼이 보여야 한다."""
+    app.root.tk.call("tk", "scaling", 96 * percent / 100 / 72)
+    app.open_settings()
+    app.root.update()
+    win = app.settings.win
+    scale = win.winfo_fpixels("1i") / 96
+    print(f"창 크기 {win.winfo_width()}x{win.winfo_height()}, 배율 {scale:.2f}")
+    assert win.winfo_reqheight() / scale <= 630
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="윈도우 전용")
 def test_real_keys_and_mouse(app, tmp_path):
     """실제로 누른 키와 마우스가 맨 앞 창에 들어가는지 확인한다."""
@@ -214,6 +234,8 @@ def test_screenshots(app):
     d.win.attributes("-topmost", True)
     shot("3_dialog.png")
     d.win.destroy()
+    s.tabs.select(2)
+    shot("4_more.png")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="윈도우 전용")

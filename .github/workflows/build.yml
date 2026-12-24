@@ -33,7 +33,7 @@ jobs:
       - name: 시험
         env:
           SHOT_DIR: shots
-        run: python -m pytest -v tests
+        run: python -m pytest -v -rP tests
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -102,5 +102,5 @@ jobs:
           $released = gh release list --json tagName --jq ".[].tagName"
           if ($LASTEXITCODE) { exit 1 }
           if ($released -contains $tag) { "$tag 은 이미 공개됨"; exit 0 }
-          gh release create $tag dist/SkydiveWakeKo-Setup.exe dist/SHA256SUMS.txt `
+          gh release create $tag dist/SkydiveWakeKo-Setup.exe dist/SHA256SUMS.txt shots/1_wake.png shots/2_commands.png `
             --target $env:GITHUB_SHA --title "Skydive 한국어 호출 $tag" --notes-file .github/release-notes.md
