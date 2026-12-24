@@ -8,7 +8,8 @@ import sys
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from . import APP_ID
+from . import APP_ID, commands
+from .commands import Command
 
 SENSITIVITY = {"엄격": 0.92, "보통": 0.85, "느슨": 0.77}
 
@@ -25,6 +26,9 @@ class Config:
     open_method: str = "app"         # app: 앱을 바로 열기 / hotkey: 단축키 누르기
     open_hotkey: str = "ctrl+shift+space"
     voice_hotkey: str = "ctrl+d"     # 비워 두면 열기만 함
+    commands_on: bool = True
+    command_name: str = ""           # 비어 있으면 호출어의 첫 낱말
+    commands: list[Command] = field(default_factory=commands.defaults)
 
     @property
     def threshold(self) -> float:
@@ -33,6 +37,15 @@ class Config:
     @property
     def wake_phrases(self) -> list[str]:
         return [p for p in [self.wake_phrase, *self.wake_aliases] if p.strip()]
+
+    @property
+    def called(self) -> str:
+        """명령 앞에 붙여 부르는 이름"""
+        return self.command_name.strip() or next(iter(self.wake_phrase.split()), "")
+
+    @property
+    def called_names(self) -> list[str]:
+        return commands.names(self.called, self.wake_phrase, self.wake_aliases) if self.called else []
 
 
 def config_dir() -> Path:
@@ -56,6 +69,10 @@ def load(path: Path | None = None) -> Config:
     if not isinstance(raw, dict):
         return cfg
     for f in fields(Config):
+        if f.name == "commands":
+            found = commands.clean(raw.get("commands"))
+            cfg.commands = commands.defaults() if found is None else found
+            continue
         value = raw.get(f.name)
         want = type(getattr(default, f.name))
         if type(value) is want and (want is not list or all(isinstance(v, str) for v in value)):

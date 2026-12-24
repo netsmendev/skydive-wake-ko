@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import messagebox, ttk
+import tkinter.font as tkfont
+from dataclasses import replace
+from tkinter import filedialog, messagebox, ttk
 from typing import TYPE_CHECKING
 
-from . import APP_NAME, __version__
+from . import APP_NAME, __version__, commands
+from .commands import KINDS, MOUSE, Command
 from .config import SENSITIVITY
-from .match import best_score, phrase_hint, phrase_problem, usable_alias
+from .match import best_score, phrase_hint, phrase_problem, similarity, usable_alias
 
 if TYPE_CHECKING:
     from .app import App
@@ -16,6 +19,11 @@ if TYPE_CHECKING:
 DEFAULT_MIC = "윈도우 기본 마이크"
 CLOSE_CHOICES = {"닫지 않음": 0, "30초": 30, "1분": 60, "2분": 120, "5분": 300, "10분": 600}
 ENROLL_COUNT = 3
+
+
+def scaled(widget: tk.Misc, size: int) -> int:
+    """화면 배율(100%, 150% 등)에 맞춘 픽셀 수"""
+    return round(size * widget.winfo_fpixels("1i") / 96)
 
 
 def tray_image(state: str, size: int = 64):
@@ -48,10 +56,18 @@ class SettingsWindow:
         win.bind("<Escape>", lambda _e: self.close())
         style = ttk.Style(win)
         style.configure("Hint.TLabel", foreground="#5b6170")
+        line = tkfont.nametofont("TkDefaultFont", win).metrics("linespace")
+        style.configure("Treeview", rowheight=line + 6)     # 화면 배율이 커도 글자가 잘리지 않게
         style.configure("Head.TLabel", font=("맑은 고딕", 11, "bold"))
-        f = ttk.Frame(win, padding=20)
-        f.grid()
+        outer = ttk.Frame(win, padding=14)
+        outer.grid()
+        tabs = self.tabs = ttk.Notebook(outer)
+        tabs.grid(row=0, column=0, sticky="nsew")
+        f = ttk.Frame(tabs, padding=16)
         f.columnconfigure(1, weight=1)
+        tabs.add(f, text="  Skydive 호출  ")
+        command_tab = ttk.Frame(tabs, padding=16)
+        tabs.add(command_tab, text="  음성 명령  ")
         row = iter(range(100))
 
         def label(text: str, r: int) -> None:
@@ -59,7 +75,7 @@ class SettingsWindow:
 
         def hint(var_or_text, r: int):
             kw = {"textvariable": var_or_text} if isinstance(var_or_text, tk.Variable) else {"text": var_or_text}
-            w = ttk.Label(f, style="Hint.TLabel", wraplength=400, justify="left", **kw)
+            w = ttk.Label(f, style="Hint.TLabel", wraplength=scaled(win, 400), justify="left", **kw)
             w.grid(row=r, column=1, columnspan=2, sticky="w", pady=(0, 6))
             return w
 
@@ -106,8 +122,8 @@ class SettingsWindow:
         self.auto_close = tk.StringVar(win, current)
         ttk.Combobox(f, textvariable=self.auto_close, values=list(self.close_choices), state="readonly",
                      width=12).grid(row=r, column=1, sticky="w", pady=6)
-        hint("Skydive는 듣고만 있어도 사용량이 줄어듭니다. 다만 오래 걸리는 작업 중에도 "
-             "이 시간이 지나면 닫히니, 긴 작업을 시킬 때는 넉넉하게 잡으세요.", next(row))
+        hint("Skydive는 듣고만 있어도 사용량이 줄어듭니다. 작업 중에도 이 시간이 지나면 "
+             "닫히니, 긴 작업을 시킬 때는 넉넉하게 잡으세요.", next(row))
 
         # 마이크
         r = next(row)
@@ -119,7 +135,10 @@ class SettingsWindow:
         ttk.Combobox(f, textvariable=self.mic, values=mics, state="readonly").grid(
             row=r, column=1, columnspan=2, sticky="ew", pady=6)
 
-        # 고급: 단축키
+        # 자주 바꾸지 않는 것은 따로 둔다. 화면 배율이 큰 노트북에서도 저장 버튼이 보여야 한다
+        f = ttk.Frame(tabs, padding=16)
+        f.columnconfigure(1, weight=1)
+        tabs.add(f, text="  기타  ")
         r = next(row)
         label("여는 단축키", r)
         self.open_key = tk.StringVar(win, cfg.open_hotkey)
@@ -141,22 +160,23 @@ class SettingsWindow:
         if not app.can_autostart:
             hint("자동 실행은 설치 파일로 설치하고 관리자 권한으로 실행했을 때 쓸 수 있습니다.", next(row))
 
-        ttk.Separator(f).grid(row=next(row), column=0, columnspan=3, sticky="ew", pady=12)
-        ttk.Label(f, text="지금 말해 보세요", style="Head.TLabel").grid(row=(r := next(row)), column=0,
-                                                              columnspan=3, sticky="w")
-        self.last_heard = ""
-        self.heard = tk.StringVar(win)
-        self.result = ttk.Label(f, textvariable=self.heard, wraplength=520, justify="left")
-        self.result.grid(row=next(row), column=0, columnspan=3, sticky="w", pady=(6, 2))
-        ttk.Label(f, text="이 창이 열려 있는 동안에는 결과만 보여주고 Skydive를 열지 않습니다.",
-                  style="Hint.TLabel").grid(row=next(row), column=0, columnspan=3, sticky="w")
+        self.commands = CommandTab(self, command_tab)
 
-        buttons = ttk.Frame(f)
-        buttons.grid(row=next(row), column=0, columnspan=3, sticky="ew", pady=(16, 0))
+        test = ttk.Frame(outer, padding=(4, 12, 4, 0))
+        test.grid(row=1, column=0, sticky="ew")
+        ttk.Label(test, text="지금 말해 보세요", style="Head.TLabel").pack(anchor="w")
+        self.last_heard: list[str] = []
+        self.heard = tk.StringVar(win)
+        self.result = ttk.Label(test, textvariable=self.heard, wraplength=scaled(win, 540), justify="left")
+        self.result.pack(anchor="w", pady=(6, 2))
+        ttk.Label(test, text="이 창이 열려 있는 동안에는 결과만 보여주고 실제로 실행하지 않습니다.",
+                  style="Hint.TLabel").pack(anchor="w")
+
+        buttons = ttk.Frame(outer, padding=(4, 14, 4, 0))
+        buttons.grid(row=2, column=0, sticky="ew")
         ttk.Label(buttons, text=f"v{__version__}", style="Hint.TLabel").pack(side="left")
         ttk.Button(buttons, text="저장", command=self.save).pack(side="right")
         ttk.Button(buttons, text="취소", command=self.close).pack(side="right", padx=8)
-        win.bind("<Return>", lambda _e: self.save())
 
         self._phrase_changed()
         self.show_state(app.mic_state)
@@ -172,6 +192,7 @@ class SettingsWindow:
         problem = phrase_problem(phrase)
         self.phrase_note.set(problem or phrase_hint(phrase))
         if phrase != self.alias_phrase:      # 호출어를 바꾸면 예전 목소리 등록은 버린다
+            self.commands.follow(self.alias_phrase, phrase)
             self.aliases, self.alias_phrase, self.enroll_left = [], phrase, 0
         self.enroll_btn.state(["disabled" if problem or self.enroll_left else "!disabled"])
         self._enroll_text()
@@ -191,32 +212,41 @@ class SettingsWindow:
         self.enroll_btn.state(["disabled"])
         self._enroll_text()
 
-    def on_heard(self, text: str) -> None:
-        self.last_heard = text
+    def on_heard(self, heard: list[str]) -> None:
+        """heard: 들린 말 그대로와, 바로 앞말까지 이어 붙인 것"""
+        self.last_heard = heard
         if self.enroll_left:
             phrase = self.phrase.get().strip()
-            if usable_alias(phrase, text):
-                clean = "".join(c for c in text if c.isalnum() or c == " ").strip()
+            text = next((h for h in heard if usable_alias(phrase, h)), None)
+            if text:
+                clean = " ".join("".join(c for c in text if c.isalnum() or c == " ").split())
                 if clean != phrase and clean not in self.aliases:
                     self.aliases.append(clean)
                 self.enroll_left -= 1
+                self.app.memory.clear()
                 self._enroll_text()
             else:
-                self._enroll_text(f"\"{text}\"로 들려서 건너뛰었습니다.")
+                self._enroll_text(f"\"{heard[0]}\"로 들려서 건너뛰었습니다.")
             if not self.enroll_left:
                 self.enroll_btn.state(["!disabled"])
         self._refresh_test()
 
     def _refresh_test(self) -> None:
-        if not hasattr(self, "heard"):
+        if not hasattr(self, "heard") or not self.last_heard:
             return
-        if not self.last_heard:
-            return
+        need = SENSITIVITY[self.sens.get()]
         phrases = [p for p in [self.phrase.get().strip(), *self.aliases] if p]
-        score, need = best_score(phrases, self.last_heard), SENSITIVITY[self.sens.get()]
-        hit = score >= need
-        self.heard.set(f"{'켜집니다' if hit else '켜지지 않습니다'}  ·  들린 말: {self.last_heard}"
-                       f"  ·  비슷한 정도 {score:.0%} (기준 {need:.0%})")
+        found = self.commands.find(self.last_heard, phrases, need)
+        score, said = max((best_score(phrases, h), h) for h in self.last_heard)
+        if found:
+            command, said = found
+            text, hit = f"명령 실행: {command.say} ({command.describe()})  ·  들린 말: {said}", True
+        else:
+            hit = score >= need
+            said = said if hit else self.last_heard[0]
+            text = (f"{'Skydive가 켜집니다' if hit else '반응하지 않습니다'}  ·  들린 말: {said}"
+                    f"  ·  호출어와 비슷한 정도 {score:.0%} (기준 {need:.0%})")
+        self.heard.set(text)
         self.result.configure(foreground="#15803d" if hit else "#b45309")
 
     def show_state(self, state: str) -> None:
@@ -235,20 +265,28 @@ class SettingsWindow:
         from .skydive import parse_hotkey
 
         phrase, stop = self.phrase.get().strip(), self.stop.get().strip()
+        tab = 0
         problem = phrase_problem(phrase) or (stop and phrase_problem(stop) and
                                              "닫는 말: " + phrase_problem(stop))
         if not problem and stop and best_score([stop], phrase) >= 0.77:
             problem = "호출어와 닫는 말이 너무 비슷합니다. 다르게 정해 주세요."
-        try:
-            if not parse_hotkey(self.open_key.get()):
-                problem = problem or "여는 단축키를 적어 주세요."
-            parse_hotkey(self.voice_key.get())
-        except ValueError as exc:
-            problem = problem or f"단축키에 {exc}"
+        if not problem:
+            problem, tab = self.commands.problem(phrase, stop), 1
+        if not problem:
+            tab = 2
+            try:
+                if not parse_hotkey(self.open_key.get()):
+                    problem = "여는 단축키를 적어 주세요."
+                parse_hotkey(self.voice_key.get())
+            except ValueError as exc:
+                problem = f"단축키를 확인해 주세요. {exc}"
         if problem:
+            self.tabs.select(tab)
             messagebox.showwarning(APP_NAME, problem, parent=self.win)
             return
         cfg = self.app.cfg
+        cfg.commands_on = self.commands.on.get()
+        cfg.command_name, cfg.commands = self.commands.saved_name(phrase), self.commands.items
         cfg.wake_phrase, cfg.wake_aliases, cfg.stop_phrase = phrase, self.aliases, stop
         cfg.sensitivity = self.sens.get()
         cfg.auto_close_seconds = self.close_choices[self.auto_close.get()]
@@ -260,4 +298,256 @@ class SettingsWindow:
 
     def close(self) -> None:
         self.app.settings = None
+        self.win.destroy()
+
+
+class CommandTab:
+    """이름 + 명령 목록"""
+
+    def __init__(self, owner: SettingsWindow, f: ttk.Frame) -> None:
+        self.owner, cfg = owner, owner.app.cfg
+        self.items = [replace(c) for c in cfg.commands]
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(3, weight=1)
+
+        self.on = tk.BooleanVar(f, cfg.commands_on)
+        ttk.Checkbutton(f, text="음성 명령 사용", variable=self.on, command=owner._refresh_test).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Label(f, text="부르는 이름").grid(row=1, column=0, sticky="w", padx=(0, 14), pady=6)
+        self.name = tk.StringVar(f, cfg.called)
+        ttk.Entry(f, textvariable=self.name, width=20, font=("맑은 고딕", 11)).grid(row=1, column=1, sticky="w")
+        self.example = tk.StringVar(f)
+        ttk.Label(f, textvariable=self.example, style="Hint.TLabel", wraplength=scaled(f, 500), justify="left").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(2, 10))
+
+        box = ttk.Frame(f)
+        box.grid(row=3, column=0, columnspan=3, sticky="nsew")
+        box.columnconfigure(0, weight=1)
+        box.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(box, columns=("say", "do"), show="headings", height=9, selectmode="browse")
+        self.tree.heading("say", text="말", anchor="w")
+        self.tree.heading("do", text="하는 일", anchor="w")
+        self.tree.column("say", width=scaled(f, 210))
+        self.tree.column("do", width=scaled(f, 290))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        bar = ttk.Scrollbar(box, command=self.tree.yview)
+        bar.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=bar.set)
+        self.tree.bind("<Double-1>", lambda _e: self.edit())
+        self.tree.bind("<Delete>", lambda _e: self.remove())
+
+        row = ttk.Frame(f)
+        row.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        for text, job in (("추가", self.add), ("고치기", self.edit), ("지우기", self.remove)):
+            ttk.Button(row, text=text, command=job).pack(side="left", padx=(0, 6))
+        ttk.Button(row, text="기본 명령으로 되돌리기", command=self.reset).pack(side="right")
+        self.fill()
+        self.name.trace_add("write", lambda *_: self._name_changed())
+        self._name_changed()
+
+    def _name_changed(self) -> None:
+        name = self.name.get().strip() or "이름"
+        self.example.set(f"\"{name} 저장해\"처럼 이름을 먼저 부르세요. 지금 맨 앞에 있는 창에서 실행됩니다. "
+                         "Skydive가 열려 있는 동안에는 쉽니다.")
+        self.owner._refresh_test()
+
+    def follow(self, old: str, new: str) -> None:
+        """이름을 따로 정하지 않았으면 호출어의 첫 낱말을 따라간다."""
+        first = lambda text: next(iter(text.split()), "")
+        if self.name.get().strip() == first(old):
+            self.name.set(first(new))
+
+    def fill(self, select: int | None = None) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for i, c in enumerate(self.items):
+            self.tree.insert("", "end", iid=str(i), values=(c.say, c.describe()))
+        if select is not None and self.items:
+            iid = str(max(0, min(select, len(self.items) - 1)))
+            self.tree.selection_set(iid)
+            self.tree.see(iid)
+
+    def _selected(self) -> int | None:
+        chosen = self.tree.selection()
+        return int(chosen[0]) if chosen else None
+
+    def add(self) -> None:
+        CommandDialog(self, None)
+
+    def edit(self) -> None:
+        if (i := self._selected()) is not None:
+            CommandDialog(self, i)
+
+    def remove(self) -> None:
+        if (i := self._selected()) is not None:
+            del self.items[i]
+            self.fill(i)
+
+    def reset(self) -> None:
+        if messagebox.askyesno(APP_NAME, "직접 추가하거나 고친 명령이 사라집니다. 기본 명령으로 되돌릴까요?",
+                               parent=self.owner.win):
+            self.items = commands.defaults()
+            self.fill()
+
+    def names(self, phrases: list[str]) -> list[str]:
+        name = self.name.get().strip() or (phrases[0].split()[0] if phrases else "")
+        return commands.names(name, phrases[0] if phrases else "", phrases[1:]) if name else []
+
+    def find(self, heard: list[str], phrases: list[str], need: float) -> tuple[Command, str] | None:
+        if self.on.get():
+            for said in heard:
+                found = commands.pick(said, self.names(phrases), self.items, need, phrases)
+                if found:
+                    return found, said
+        return None
+
+    def saved_name(self, phrase: str) -> str:
+        """호출어의 첫 낱말 그대로면 비워 둔다. 나중에 호출어를 바꾸면 이름도 따라 바뀐다."""
+        name = self.name.get().strip()
+        return "" if name == phrase.split()[0] else name
+
+    def problem(self, phrase: str, stop: str) -> str | None:
+        if not self.on.get():
+            return None
+        name = self.name.get().strip() or phrase.split()[0]
+        if commands.say_problem(name, []):
+            return "부르는 이름은 한글 두 글자 이상으로 적어 주세요."
+        for other in filter(None, (phrase, stop)):
+            for c in self.items:
+                full = f"{name} {c.say}"
+                if min(similarity(full, other), similarity(other, full)) >= 0.85:
+                    return f"\"{full}\"가 \"{other}\"와 너무 비슷합니다. 둘 중 하나를 바꿔 주세요."
+        return None
+
+
+class CommandDialog:
+    """명령 하나를 추가하거나 고치는 창"""
+
+    KEY_NAMES = {"Prior": "pageup", "Next": "pagedown", "Return": "enter", "Escape": "esc", "BackSpace": "backspace",
+                 "Print": "printscreen", "plus": "plus", "equal": "plus", "minus": "minus", "comma": "comma",
+                 "period": "period"}
+
+    def __init__(self, tab: CommandTab, index: int | None) -> None:
+        self.tab, self.index = tab, index
+        now = tab.items[index] if index is not None else Command("", "keys", "")
+        win = self.win = tk.Toplevel(tab.owner.win)
+        win.title("명령 고치기" if index is not None else "명령 추가")
+        win.transient(tab.owner.win)
+        win.resizable(False, False)
+        f = ttk.Frame(win, padding=18)
+        f.grid()
+        ttk.Label(f, text="말").grid(row=0, column=0, sticky="w", padx=(0, 14), pady=6)
+        self.say = tk.StringVar(win, now.say)
+        entry = ttk.Entry(f, textvariable=self.say, width=34)
+        entry.grid(row=0, column=1, columnspan=2, sticky="ew")
+        ttk.Label(f, text="하는 일").grid(row=1, column=0, sticky="w", pady=6)
+        self.kind = tk.StringVar(win, KINDS[now.kind])
+        kinds = ttk.Combobox(f, textvariable=self.kind, values=list(KINDS.values()), state="readonly")
+        kinds.grid(row=1, column=1, columnspan=2, sticky="ew")
+        kinds.bind("<<ComboboxSelected>>", lambda _e: self._kind_changed())
+        self.values = {"keys": tk.StringVar(win), "open": tk.StringVar(win),
+                       "mouse": tk.StringVar(win, MOUSE["click"])}
+        if now.kind == "mouse":
+            self.values["mouse"].set(MOUSE.get(now.value, MOUSE["click"]))
+        elif now.kind in self.values:
+            self.values[now.kind].set(now.value)
+        self.area = ttk.Frame(f)
+        self.area.grid(row=2, column=1, columnspan=2, sticky="ew", pady=6)
+        self.note = ttk.Label(f, style="Hint.TLabel", wraplength=scaled(win, 330), justify="left")
+        self.note.grid(row=3, column=1, columnspan=2, sticky="w")
+        row = ttk.Frame(f)
+        row.grid(row=4, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        ttk.Button(row, text="취소", command=win.destroy).pack(side="left", padx=8)
+        ttk.Button(row, text="확인", command=self.accept).pack(side="left")
+        self._kind_changed()
+        entry.focus_set()
+        win.update_idletasks()
+        parent = tab.owner.win
+        win.geometry(f"+{parent.winfo_rootx() + 60}+{parent.winfo_rooty() + 90}")
+        win.grab_set()
+
+    def _code(self) -> str:
+        return next(k for k, v in KINDS.items() if v == self.kind.get())
+
+    def _kind_changed(self) -> None:
+        for w in self.area.winfo_children():
+            w.destroy()
+        code = self._code()
+        notes = {
+            "keys": "예: ctrl+shift+t, alt+f4, f5, win+d. 여러 번 누르려면 volume_up*5처럼 적습니다. "
+                    "윈도우 키가 들어간 단축키는 직접 적어 주세요.",
+            "open": "프로그램이나 파일을 고르거나 https://로 시작하는 주소를 적습니다.",
+            "mouse": "지금 마우스가 있는 자리에서 실행합니다.",
+            "lock": "윈도우 잠금 화면으로 갑니다."}
+        self.note.configure(text=notes[code])
+        if code == "mouse":
+            ttk.Combobox(self.area, textvariable=self.values["mouse"], values=list(MOUSE.values()),
+                         state="readonly").pack(side="left")
+        elif code in ("keys", "open"):
+            ttk.Entry(self.area, textvariable=self.values[code], width=24).pack(side="left", padx=(0, 6))
+            if code == "keys":
+                self.catch = ttk.Button(self.area, text="키 눌러서 입력", command=self._catch_keys)
+                self.catch.pack(side="left")
+            else:
+                ttk.Button(self.area, text="찾아보기", command=self._browse).pack(side="left")
+
+    def _browse(self) -> None:
+        path = filedialog.askopenfilename(parent=self.win, title="열 프로그램이나 파일")
+        if path:
+            self.values["open"].set(path)
+
+    def _catch_keys(self) -> None:
+        self.catch.configure(text="지금 누르세요")
+        self.catch.focus_set()
+        self.catch.bind("<KeyPress>", self._caught)
+
+    def _caught(self, event) -> str:
+        from .skydive import VK
+
+        key = self.KEY_NAMES.get(event.keysym, event.keysym.lower())
+        if event.keysym.split("_")[0] in ("Control", "Shift", "Alt", "Win", "Super"):
+            return "break"
+        if len(key) != 1 or key not in VK:      # 한글 입력 상태여도 눌린 자리로 알아낸다
+            key = next((n for n, code in VK.items() if code == event.keycode), key)
+        if key in VK:
+            mods = [n for n, bit in (("ctrl", 0x4), ("alt", 0x20000), ("shift", 0x1)) if event.state & bit]
+            self.values["keys"].set("+".join([*mods, key]))
+        else:
+            self.note.configure(text="알아보지 못한 키입니다. 한/영 키로 영어로 바꾼 뒤 다시 누르거나 직접 적어 주세요.")
+        self.catch.unbind("<KeyPress>")
+        self.catch.configure(text="키 눌러서 입력")
+        return "break"
+
+    def accept(self) -> None:
+        import os
+
+        from .skydive import is_url, parse_hotkey
+
+        say, kind = " ".join(self.say.get().split()), self._code()
+        others = [c.say for i, c in enumerate(self.tab.items) if i != self.index]
+        problem, value = commands.say_problem(say, others), ""
+        if kind == "keys":
+            value = self.values["keys"].get().strip().lower().replace(" ", "")
+            try:
+                if not parse_hotkey(value):
+                    problem = problem or "누를 단축키를 적어 주세요."
+            except ValueError as exc:
+                problem = problem or f"단축키를 확인해 주세요. {exc}"
+            if value.replace(" ", "") == "win+l":
+                problem = problem or "화면 잠금은 '하는 일'에서 '화면 잠그기'를 골라 주세요."
+        elif kind == "mouse":
+            value = next(k for k, v in MOUSE.items() if v == self.values["mouse"].get())
+        elif kind == "open":
+            value = self.values["open"].get().strip().strip('"')
+            if not (is_url(value) or os.path.exists(os.path.expandvars(value or "?"))):
+                problem = problem or "프로그램이나 파일을 찾지 못했습니다. 위치를 확인해 주세요."
+        if problem:
+            messagebox.showwarning(APP_NAME, problem, parent=self.win)
+            return
+        command = Command(say, kind, value)
+        if self.index is None:
+            self.tab.items.append(command)
+            self.tab.fill(len(self.tab.items) - 1)
+        else:
+            self.tab.items[self.index] = command
+            self.tab.fill(self.index)
         self.win.destroy()

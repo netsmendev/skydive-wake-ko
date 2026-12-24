@@ -102,3 +102,24 @@ def usable_alias(phrase: str, heard: str) -> bool:
     """
     p, h = len(jamo(phrase)), len(jamo(heard))
     return bool(h) and 0.8 * p <= h <= 1.4 * p and similarity(phrase, heard) >= 0.6
+
+
+class Memory:
+    """방금 들은 짧은 말을 잠깐 기억해, "코비야 (쉬고) 일하자"처럼 나눠 말해도 이어 붙인다."""
+
+    WAIT = 4.0          # 앞말이 끝나고 뒷말이 끝날 때까지 기다리는 시간(초)
+    LONGEST = 8         # 이보다 긴 앞말은 대화로 보고 잇지 않는다(글자 수)
+
+    def __init__(self) -> None:
+        self._text, self._time = "", 0.0
+
+    def join(self, text: str, now: float) -> list[str]:
+        """들린 말 그대로와, 앞말을 붙인 것. 앞의 것부터 확인하면 된다."""
+        out = [text]
+        if self._text and now - self._time <= self.WAIT:
+            out.append(f"{self._text} {text}")
+        self._text, self._time = (text, now) if syllables(text) <= self.LONGEST else ("", 0.0)
+        return out
+
+    def clear(self) -> None:
+        self._text = ""

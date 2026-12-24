@@ -147,6 +147,7 @@ class Listener(threading.Thread):
             log.exception("음성인식 모델을 열지 못함")
             self.on_state("model_error")
             return
+        last_error = ""
         while not self._quit.is_set():
             if not self._on.is_set():
                 self.on_state("paused")     # 멈춤: 마이크를 완전히 닫는다
@@ -171,7 +172,9 @@ class Listener(threading.Thread):
                             self.on_text(heard)
                         self.on_tick(rec.speaking)
             except Exception as exc:  # 마이크 없음, 뽑힘, 권한 꺼짐, 소리 끊김
-                log.warning("마이크 오류: %r", exc)
+                if repr(exc) != last_error:     # 같은 오류로 기록이 가득 차지 않게
+                    last_error = repr(exc)
+                    log.warning("마이크 오류: %s", last_error)
                 self.on_state("mic_error")
                 # 장치를 새로 꽂아도 알아보도록 목록을 다시 읽는다
                 try:
