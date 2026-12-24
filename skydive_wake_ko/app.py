@@ -1,0 +1,231 @@
+"""트레이 프로그램 본체: 들은 말을 보고 Skydive를 열고 닫는다."""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox
+
+from . import APP_NAME, config, skydive
+from .engine import Listener, input_devices
+from .match import best_score
+from .ui import SettingsWindow, tray_image
+
+log = logging.getLogger(__name__)
+COOLDOWN = 3.0
+
+PROBLEMS = {
+    "no_window": "Skydive를 열지 못했습니다. ChatGPT 앱에서 Skydive를 한 번 직접 열어 설정을 마쳐 주세요.",
+    "no_focus": "Skydive는 열었지만 마이크를 켜지 못했습니다. Skydive 창을 한 번 누른 뒤 다시 불러 주세요.",
+    "no_admin": "Skydive는 열었지만 관리자 권한이 없어 마이크를 켜지 못했습니다. "
+                "프로그램을 다시 실행하고 윈도우 확인 창에서 '예'를 눌러 주세요.",
+}
+
+
+class App:
+    def __init__(self, cfg: config.Config | None = None, tray: bool = True) -> None:
+        self.cfg = cfg or config.load()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.events: queue.Queue[tuple] = queue.Queue()
+        self.settings: SettingsWindow | None = None
+        self.mic_state = "loading"
+        self.session = False      # 호출어로 연 Skydive가 떠 있는지
+        self.busy = False         # 열거나 닫는 중
+        self.last_voice = 0.0
+        self.last_action = 0.0
+        self.can_autostart = skydive.is_admin() and skydive.installed_safely()
+        self.autostart = skydive.autostart_enabled()
+        self.icon = self._make_tray() if tray else None
+        self.listener = Listener(
+            on_text=lambda t: self.events.put(("heard", t)),
+            on_state=lambda s: self.events.put(("mic", s)),
+            on_tick=self._tick)
+        self.listener.device = self.cfg.microphone
+
+    # --- 트레이 ---
+    def _make_tray(self):
+        import pystray
+
+        item = pystray.MenuItem
+        send = lambda name: lambda *_: self.events.put((name,))
+        return pystray.Icon("skydive-wake-ko", tray_image("loading"), APP_NAME, pystray.Menu(
+            item(lambda _: self.status_text(), None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            item("듣기", send("toggle"), checked=lambda _: self.listener.enabled),
+            item("설정", send("settings"), default=True),
+            pystray.Menu.SEPARATOR,
+            item("끝내기", send("quit"))))
+
+    @property
+    def state(self) -> str:
+        return "session" if self.session and self.mic_state == "ready" else self.mic_state
+
+    def status_text(self) -> str:
+        return {"ready": f"대기 중: \"{self.cfg.wake_phrase}\"" if self.cfg.wake_phrase else "호출어를 정해 주세요",
+                "session": "Skydive 사용 중", "paused": "멈춤", "loading": "준비 중",
+                "mic_error": "마이크를 쓸 수 없음", "model_error": "음성인식 파일 없음"}[self.state]
+
+    def refresh(self) -> None:
+        if self.icon:
+            self.icon.icon = tray_image(self.state)
+            self.icon.title = f"{APP_NAME} - {self.status_text()}"[:127]
+            self.icon.update_menu()
+
+    def notify(self, text: str) -> None:
+        if self.icon:
+            try:
+                self.icon.notify(text, APP_NAME)
+            except Exception:
+                log.debug("알림 실패", exc_info=True)
+
+    def beep(self, freq: int) -> None:
+        if not self.cfg.sound:
+            return
+
+        def play() -> None:
+            try:
+                import winsound
+                winsound.Beep(freq, 130)
+            except (ImportError, RuntimeError):
+                pass
+        threading.Thread(target=play, daemon=True).start()
+
+    # --- 들은 말 처리 ---
+    def _tick(self, speaking: bool) -> None:
+        if speaking:
+            self.last_voice = time.monotonic()
+
+    def on_heard(self, text: str) -> None:
+        """들린 말은 비교만 하고 버린다. 파일이나 로그에 남기지 않는다."""
+        self.last_voice = now = time.monotonic()
+        if self.settings:
+            self.settings.on_heard(text)
+            return
+        if self.busy or now - self.last_action < COOLDOWN:
+            return
+        if self.session:
+            if self.cfg.stop_phrase and best_score([self.cfg.stop_phrase], text) >= self.cfg.threshold:
+                self._run(self._close)
+        elif best_score(self.cfg.wake_phrases, text) >= self.cfg.threshold:
+            self.beep(880)
+            self._run(self._open)
+
+    def _run(self, job) -> None:
+        self.busy = True
+
+        def work() -> None:
+            try:
+                result = job()
+            except Exception:
+                log.exception("Skydive 조작 실패")
+                result = ("problem", "no_window")
+            self.events.put(result)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _open(self) -> tuple:
+        result = skydive.open_skydive(self.cfg.open_method, self.cfg.open_hotkey, self.cfg.voice_hotkey)
+        return ("opened",) if result == "ok" else ("problem", result)
+
+    def _close(self) -> tuple:
+        return ("closed", skydive.close_skydive())
+
+    def check_session(self) -> None:
+        if self.session and not self.busy:
+            if not skydive.find_window():      # 사용자가 직접 닫음
+                self.session = False
+                self.refresh()
+            elif (self.cfg.auto_close_seconds and self.listener.enabled and self.mic_state == "ready"
+                  and time.monotonic() - self.last_voice > self.cfg.auto_close_seconds):
+                self._run(self._close)
+        self.root.after(1000, self.check_session)
+
+    # --- 설정 ---
+    def microphones(self) -> list[str]:
+        return input_devices()
+
+    def open_settings(self) -> None:
+        if self.settings:
+            self.settings.win.lift()
+            self.settings.win.focus_force()
+        else:
+            self.settings = SettingsWindow(self)
+
+    def apply_settings(self, autostart: bool) -> bool:
+        try:
+            config.save(self.cfg)
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"설정을 저장하지 못했습니다.\n{exc}")
+            return False
+        if self.can_autostart and autostart != self.autostart:
+            if skydive.set_autostart(autostart):
+                self.autostart = autostart
+            else:
+                messagebox.showwarning(APP_NAME, "자동 실행 설정을 바꾸지 못했습니다. 나머지 설정은 저장했습니다.")
+        self.listener.set_device(self.cfg.microphone)
+        self.refresh()
+        return True
+
+    # --- 실행 ---
+    def handle(self, event: tuple) -> None:
+        name = event[0]
+        if name == "heard":
+            self.on_heard(event[1])
+        elif name == "mic":
+            changed, self.mic_state = self.mic_state != event[1], event[1]
+            if self.settings:
+                self.settings.show_state(event[1])
+            if changed:
+                self.refresh()
+                if event[1] == "mic_error":
+                    self.notify("마이크를 쓸 수 없습니다. 연결되면 자동으로 다시 듣습니다.")
+        elif name in ("opened", "problem"):
+            self.busy, self.last_action = False, time.monotonic()
+            self.last_voice = self.last_action
+            self.session = name == "opened" or event[1] != "no_window"
+            if name == "problem":
+                self.beep(330)
+                self.notify(PROBLEMS[event[1]])
+            self.refresh()
+        elif name == "closed":
+            self.busy, self.last_action = False, time.monotonic()
+            self.session = not event[1]
+            self.last_voice = self.last_action
+            self.beep(520 if event[1] else 330)
+            if not event[1]:
+                self.notify("Skydive를 닫지 못했습니다. 직접 닫아 주세요.")
+            self.refresh()
+        elif name == "toggle":
+            self.listener.set_enabled(not self.listener.enabled)
+        elif name == "settings":
+            self.open_settings()
+        elif name == "quit":
+            self.listener.stop()
+            if self.icon:
+                self.icon.stop()
+            self.root.quit()
+
+    def poll(self) -> None:
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self.handle(event)
+            except Exception:
+                log.exception("처리 실패: %s", event[0])
+        self.root.after(50, self.poll)
+
+    def run(self) -> None:
+        if self.icon:
+            self.icon.run_detached()
+        self.listener.start()
+        self.poll()
+        self.check_session()
+        if not self.cfg.wake_phrase:
+            self.open_settings()
+        self.root.mainloop()

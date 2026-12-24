@@ -1,0 +1,5 @@
+numpy>=2.1
+sherpa-onnx==2.0.4
+sounddevice>=0.5
+pystray>=0.19.5
+Pillow>=11

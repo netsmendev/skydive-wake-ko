@@ -1,0 +1,95 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write   # 태그를 올렸을 때 릴리스를 만들기 위해
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest pyinstaller
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: models-${{ hashFiles('tools/get_models.py') }}
+      - run: python tools/get_models.py
+
+      - name: 시험
+        run: python -m pytest -v tests
+
+      - name: 실행 파일 만들기
+        run: |
+          python tools/make_icon.py
+          pyinstaller --noconfirm --windowed --name SkydiveWakeKo --icon build/app.ico `
+            --add-data "models;models" --collect-all sherpa_onnx --collect-all sounddevice `
+            --hidden-import pystray._win32 skydive_wake_ko/__main__.py
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: 설치 파일 만들기
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = python -c "import skydive_wake_ko; print(skydive_wake_ko.__version__)"
+          & $iscc /DAppVersion=$version installer\setup.iss
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: 설치해서 시험
+        shell: pwsh
+        run: |
+          Start-Process dist\SkydiveWakeKo-Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          $exe = "$env:ProgramFiles\SkydiveWakeKo\SkydiveWakeKo.exe"
+          $p = Start-Process $exe -ArgumentList "--self-test","tests\audio","--out","selftest.txt" -Wait -PassThru
+          Get-Content selftest.txt -Encoding utf8
+          if ($p.ExitCode) { exit 1 }
+          $app = Start-Process $exe -ArgumentList "--no-admin" -PassThru
+          Start-Sleep 12
+          $log = "$env:APPDATA\SkydiveWakeKo\app.log"
+          if (Test-Path $log) { Get-Content $log -Encoding utf8 }
+          if ($app.HasExited) { throw "프로그램이 바로 꺼짐" }
+          if (Select-String -Path $log -Pattern "Traceback" -Quiet -ErrorAction SilentlyContinue) { throw "오류 기록 있음" }
+          $un = Start-Process "$env:ProgramFiles\SkydiveWakeKo\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait -PassThru
+          Start-Sleep 3
+          if (Test-Path $exe) { throw "제거되지 않음" }
+
+      - name: 확인용 해시
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist\SkydiveWakeKo-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  SkydiveWakeKo-Setup.exe" | Set-Content dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+          "{0:N0} MB" -f ((Get-Item dist\SkydiveWakeKo-Setup.exe).Length / 1MB)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkydiveWakeKo-Setup
+          path: |
+            dist/SkydiveWakeKo-Setup.exe
+            dist/SHA256SUMS.txt
+
+      - name: 릴리스
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/SkydiveWakeKo-Setup.exe dist/SHA256SUMS.txt `
+            --title "Skydive 한국어 호출 $env:GITHUB_REF_NAME" --notes-file .github/release-notes.md
