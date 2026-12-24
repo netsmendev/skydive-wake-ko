@@ -21,12 +21,30 @@ _NO_WINDOW = 0x08000000
 
 VK = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "space": 0x20, "esc": 0x1B,
       "enter": 0x0D, "tab": 0x09, **{f"f{i}": 0x6F + i for i in range(1, 25)},
+      "backspace": 0x08, "delete": 0x2E, "insert": 0x2D, "home": 0x24, "end": 0x23,
+      "pageup": 0x21, "pagedown": 0x22, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+      "printscreen": 0x2C, "hangul": 0x15, "plus": 0xBB, "minus": 0xBD, "comma": 0xBC, "period": 0xBE,
+      "volume_up": 0xAF, "volume_down": 0xAE, "volume_mute": 0xAD, "play_pause": 0xB3,
+      "next_track": 0xB0, "prev_track": 0xB1,
       **{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz0123456789"}}
+_EXTENDED = {VK[k] for k in ("win", "delete", "insert", "home", "end", "pageup", "pagedown", "left", "up",
+                             "right", "down", "printscreen", "volume_up", "volume_down", "volume_mute",
+                             "play_pause", "next_track", "prev_track")}
+
+
+def split_repeat(text: str) -> tuple[str, int]:
+    """'volume_up*5' -> ('volume_up', 5)"""
+    keys, _, times = text.partition("*")
+    if not times:
+        return keys, 1
+    if not times.strip().isdigit() or not 1 <= int(times) <= 20:
+        raise ValueError("반복 횟수는 1~20으로 적어 주세요")
+    return keys, int(times)
 
 
 def parse_hotkey(text: str) -> list[int]:
     """'ctrl+shift+space' -> 가상 키 코드. 모르는 키가 있으면 ValueError."""
-    names = [n.strip().lower() for n in text.split("+") if n.strip()]
+    names = [n.strip().lower() for n in split_repeat(text)[0].split("+") if n.strip()]
     unknown = [n for n in names if n not in VK]
     if unknown:
         raise ValueError(f"알 수 없는 키: {', '.join(unknown)}")
@@ -144,17 +162,69 @@ def _focus(hwnd: int) -> bool:
     return _foreground_is_skydive()
 
 
+def _send(item: "_INPUT") -> bool:
+    return user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT)) == 1
+
+
+def _key(code: int, up: bool) -> bool:
+    flags = (2 if up else 0) | (1 if code in _EXTENDED else 0)
+    return _send(_INPUT(type=1, u=_UNION(ki=_KEYBDINPUT(code, 0, flags, 0, 0))))
+
+
 def press(hotkey: str) -> bool:
-    codes = parse_hotkey(hotkey)
+    codes, times = parse_hotkey(hotkey), split_repeat(hotkey)[1]
     if not codes:
         return False
-    events = [(c, 0) for c in codes] + [(c, 2) for c in reversed(codes)]
-    for code, flag in events:
-        item = _INPUT(type=1, u=_UNION(ki=_KEYBDINPUT(code, 0, flag, 0, 0)))
-        if user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT)) != 1:
+    ok = True
+    for _ in range(times):
+        down: list[int] = []
+        try:
+            for code in codes:
+                ok = _key(code, up=False) and ok
+                down.append(code)
+                time.sleep(0.02)
+        finally:
+            for code in reversed(down):     # 키가 눌린 채 남지 않게 꼭 뗀다
+                ok = _key(code, up=True) and ok
+                time.sleep(0.02)
+    return ok
+
+
+def mouse(action: str) -> bool:
+    """지금 마우스가 있는 자리에서 누르거나 굴린다."""
+    def event(flags: int, data: int = 0) -> bool:
+        return _send(_INPUT(type=0, u=_UNION(mi=_MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flags, 0, 0))))
+
+    if action in ("up", "down"):
+        return all([event(0x0800, 120 if action == "up" else -120) for _ in range(5)])
+    down, up = (0x0008, 0x0010) if action == "right" else (0x0002, 0x0004)
+    return all([event(f) for f in (down, up) * (2 if action == "double" else 1)])
+
+
+def is_url(target: str) -> bool:
+    return target.lower().startswith(("https://", "http://"))
+
+
+def open_target(target: str) -> bool:
+    """프로그램, 파일, 주소를 연다. 탐색기를 거쳐 관리자 권한이 넘어가지 않게 한다."""
+    if not is_url(target):
+        target = os.path.normpath(os.path.expandvars(target.strip().strip('"')))
+        if not os.path.exists(target):
             return False
-        time.sleep(0.02)
+    subprocess.Popen(["explorer.exe", target])
     return True
+
+
+def run_command(kind: str, value: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    if kind == "keys":
+        return press(value)
+    if kind == "mouse":
+        return mouse(value)
+    if kind == "open":
+        return open_target(value)
+    return bool(user32.LockWorkStation())   # Win+L은 프로그램이 대신 누를 수 없다
 
 
 _app_id: str | None = None

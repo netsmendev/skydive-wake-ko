@@ -31,7 +31,15 @@ jobs:
       - run: python tools/get_models.py
 
       - name: 시험
+        env:
+          SHOT_DIR: shots
         run: python -m pytest -v tests
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots
 
       - name: 실행 파일 만들기
         run: |

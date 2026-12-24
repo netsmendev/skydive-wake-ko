@@ -9,9 +9,9 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 
-from . import APP_NAME, config, skydive
+from . import APP_NAME, commands, config, skydive
 from .engine import Listener, input_devices
-from .match import best_score
+from .match import Memory, best_score
 from .ui import SettingsWindow, tray_image
 
 log = logging.getLogger(__name__)
@@ -37,6 +37,7 @@ class App:
         self.busy = False         # 열거나 닫는 중
         self.last_voice = 0.0
         self.last_action = 0.0
+        self.memory = Memory()
         self.can_autostart = skydive.is_admin() and skydive.installed_safely()
         self.autostart = skydive.autostart_enabled()
         self.icon = self._make_tray() if tray else None
@@ -102,17 +103,39 @@ class App:
     def on_heard(self, text: str) -> None:
         """들린 말은 비교만 하고 버린다. 파일이나 로그에 남기지 않는다."""
         self.last_voice = now = time.monotonic()
+        heard = self.memory.join(text, now)
         if self.settings:
-            self.settings.on_heard(text)
+            self.settings.on_heard(heard)
             return
         if self.busy or now - self.last_action < COOLDOWN:
             return
         if self.session:
-            if self.cfg.stop_phrase and best_score([self.cfg.stop_phrase], text) >= self.cfg.threshold:
+            # Skydive가 듣는 동안에는 명령을 두 번 처리하지 않게 닫는 말만 본다
+            if self.cfg.stop_phrase and self._score([self.cfg.stop_phrase], heard) >= self.cfg.threshold:
                 self._run(self._close)
-        elif best_score(self.cfg.wake_phrases, text) >= self.cfg.threshold:
+            return
+        command = self.find_command(heard)
+        if command:
+            self.memory.clear()
+            self.beep(1200)
+            self._run(lambda: self._command(command))
+        elif self._score(self.cfg.wake_phrases, heard) >= self.cfg.threshold:
+            self.memory.clear()
             self.beep(880)
             self._run(self._open)
+
+    @staticmethod
+    def _score(phrases: list[str], heard: list[str]) -> float:
+        return max(best_score(phrases, said) for said in heard)
+
+    def find_command(self, heard: list[str]) -> commands.Command | None:
+        cfg = self.cfg
+        if cfg.commands_on:
+            for said in heard:
+                found = commands.pick(said, cfg.called_names, cfg.commands, cfg.threshold, cfg.wake_phrases)
+                if found:
+                    return found
+        return None
 
     def _run(self, job) -> None:
         self.busy = True
@@ -129,6 +152,14 @@ class App:
     def _open(self) -> tuple:
         result = skydive.open_skydive(self.cfg.open_method, self.cfg.open_hotkey, self.cfg.voice_hotkey)
         return ("opened",) if result == "ok" else ("problem", result)
+
+    def _command(self, command: commands.Command) -> tuple:
+        try:
+            done = skydive.run_command(command.kind, command.value)
+        except (OSError, ValueError):
+            log.exception("명령 실행 실패")
+            done = False
+        return ("command", command, done)
 
     def _close(self) -> tuple:
         return ("closed", skydive.close_skydive())
@@ -190,6 +221,11 @@ class App:
                 self.beep(330)
                 self.notify(PROBLEMS[event[1]])
             self.refresh()
+        elif name == "command":
+            self.busy = False       # 명령은 이어서 말할 수 있게 쉬는 시간을 두지 않는다
+            if not event[2]:
+                self.beep(330)
+                self.notify(f"\"{event[1].say}\" 명령을 실행하지 못했습니다. 설정을 확인해 주세요.")
         elif name == "closed":
             self.busy, self.last_action = False, time.monotonic()
             self.session = not event[1]
