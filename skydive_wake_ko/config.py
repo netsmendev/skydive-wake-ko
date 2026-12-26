@@ -20,14 +20,15 @@ class Config:
     wake_aliases: list[str] = field(default_factory=list)  # 목소리 등록으로 추가된 표현
     stop_phrase: str = ""            # 비워 두면 쓰지 않음
     sensitivity: str = "보통"
-    auto_close_seconds: int = 60     # 말이 없으면 닫기. 0이면 닫지 않음
+    auto_close_seconds: int = 300    # 말도 움직임도 없으면 닫기. 0이면 닫지 않음
     microphone: str = ""             # 비어 있으면 윈도우 기본 마이크
     sound: bool = True
     open_method: str = "app"         # app: 앱을 바로 열기 / hotkey: 단축키 누르기
     open_hotkey: str = "ctrl+shift+space"
     voice_hotkey: str = "ctrl+d"     # 비워 두면 열기만 함
     commands_on: bool = True
-    command_name: str = ""           # 비어 있으면 호출어의 첫 낱말
+    command_name: str = ""           # 비어 있으면 호출어에서 짐작한다
+    commands_bare: bool = False      # 이름 없이 명령만 말해도 실행
     commands: list[Command] = field(default_factory=commands.defaults)
 
     @property
@@ -41,7 +42,7 @@ class Config:
     @property
     def called(self) -> str:
         """명령 앞에 붙여 부르는 이름"""
-        return self.command_name.strip() or next(iter(self.wake_phrase.split()), "")
+        return self.command_name.strip() or commands.guess_name(self.wake_phrase, self.wake_aliases)
 
     @property
     def called_names(self) -> list[str]:
@@ -77,6 +78,8 @@ def load(path: Path | None = None) -> Config:
         want = type(getattr(default, f.name))
         if type(value) is want and (want is not list or all(isinstance(v, str) for v in value)):
             setattr(cfg, f.name, value)
+    if "commands_bare" not in raw and cfg.auto_close_seconds == 60:
+        cfg.auto_close_seconds = default.auto_close_seconds     # 0.2.0까지의 짧은 기본값을 새 기본값으로
     cfg.auto_close_seconds = max(0, min(3600, cfg.auto_close_seconds))
     if cfg.sensitivity not in SENSITIVITY:
         cfg.sensitivity = default.sensitivity

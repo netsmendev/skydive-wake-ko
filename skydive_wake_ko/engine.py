@@ -167,6 +167,9 @@ class Listener(threading.Thread):
                                     device=self.device or None, callback=callback):
                     rec.reset()
                     self.on_state("ready")
+                    if last_error:
+                        log.info("마이크가 다시 연결됨")
+                        last_error = ""
                     while not (self._quit.is_set() or self._reopen.is_set() or not self._on.is_set()):
                         for heard in rec.feed(chunks.get(timeout=3)):
                             self.on_text(heard)

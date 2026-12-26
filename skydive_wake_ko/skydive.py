@@ -72,6 +72,11 @@ if sys.platform == "win32":
     class _INPUT(ctypes.Structure):
         _fields_ = [("type", wintypes.DWORD), ("u", _UNION)]
 
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+    kernel32.GetTickCount.restype = wintypes.DWORD
     _ENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [_ENUMPROC, wintypes.LPARAM]
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -290,6 +295,16 @@ def open_skydive(open_method: str, hotkey: str, voice_hotkey: str) -> str:
     if not _focus(hwnd):
         return "no_focus"
     return "ok" if press(voice_hotkey) else "no_admin"
+
+
+def idle_seconds() -> float:
+    """마우스나 키보드가 마지막으로 움직인 뒤 지난 시간. Skydive가 대신 움직인 것도 포함된다."""
+    if sys.platform != "win32":
+        return float("inf")
+    info = _LASTINPUTINFO(ctypes.sizeof(_LASTINPUTINFO), 0)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        return float("inf")
+    return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
 
 
 def close_skydive() -> bool:

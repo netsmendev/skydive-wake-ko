@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .app import App
 
 DEFAULT_MIC = "윈도우 기본 마이크"
-CLOSE_CHOICES = {"닫지 않음": 0, "30초": 30, "1분": 60, "2분": 120, "5분": 300, "10분": 600}
+CLOSE_CHOICES = {"닫지 않음": 0, "30초": 30, "1분": 60, "2분": 120, "5분": 300, "10분": 600, "30분": 1800}
 ENROLL_COUNT = 3
 
 
@@ -115,15 +115,15 @@ class SettingsWindow:
         self.stop = tk.StringVar(win, cfg.stop_phrase)
         ttk.Entry(f, textvariable=self.stop, width=30).grid(row=r, column=1, columnspan=2, sticky="ew", pady=6)
         r = next(row)
-        label("말이 없으면 닫기", r)
+        label("쓰지 않으면 닫기", r)
         current = next((k for k, v in CLOSE_CHOICES.items() if v == cfg.auto_close_seconds),
                        f"{cfg.auto_close_seconds}초")
         self.close_choices = {**CLOSE_CHOICES, current: cfg.auto_close_seconds}
         self.auto_close = tk.StringVar(win, current)
         ttk.Combobox(f, textvariable=self.auto_close, values=list(self.close_choices), state="readonly",
                      width=12).grid(row=r, column=1, sticky="w", pady=6)
-        hint("Skydive는 듣고만 있어도 사용량이 줄어듭니다. 작업 중에도 이 시간이 지나면 "
-             "닫히니, 긴 작업을 시킬 때는 넉넉하게 잡으세요.", next(row))
+        hint("Skydive는 듣고만 있어도 사용량이 줄어듭니다. 말이 없고 마우스와 키보드도 "
+             "이 시간만큼 멈춰 있으면 먼저 알린 뒤 닫습니다.", next(row))
 
         # 마이크
         r = next(row)
@@ -192,7 +192,7 @@ class SettingsWindow:
         problem = phrase_problem(phrase)
         self.phrase_note.set(problem or phrase_hint(phrase))
         if phrase != self.alias_phrase:      # 호출어를 바꾸면 예전 목소리 등록은 버린다
-            self.commands.follow(self.alias_phrase, phrase)
+            self.commands.follow(self.alias_phrase, self.aliases, phrase, [])
             self.aliases, self.alias_phrase, self.enroll_left = [], phrase, 0
         self.enroll_btn.state(["disabled" if problem or self.enroll_left else "!disabled"])
         self._enroll_text()
@@ -229,6 +229,7 @@ class SettingsWindow:
                 self._enroll_text(f"\"{heard[0]}\"로 들려서 건너뛰었습니다.")
             if not self.enroll_left:
                 self.enroll_btn.state(["!disabled"])
+                self.commands.follow(phrase, [], phrase, self.aliases)
         self._refresh_test()
 
     def _refresh_test(self) -> None:
@@ -243,11 +244,25 @@ class SettingsWindow:
             text, hit = f"명령 실행: {command.say} ({command.describe()})  ·  들린 말: {said}", True
         else:
             hit = score >= need
-            said = said if hit else self.last_heard[0]
-            text = (f"{'Skydive가 켜집니다' if hit else '반응하지 않습니다'}  ·  들린 말: {said}"
-                    f"  ·  호출어와 비슷한 정도 {score:.0%} (기준 {need:.0%})")
+            if hit:
+                text = f"Skydive가 켜집니다  ·  들린 말: {said}"
+            else:
+                text = f"반응하지 않습니다  ·  들린 말: {self.last_heard[0]}\n{self._why_not(phrases, score, need)}"
         self.heard.set(text)
         self.result.configure(foreground="#15803d" if hit else "#b45309")
+
+    def _why_not(self, phrases: list[str], score: float, need: float) -> str:
+        """왜 반응하지 않았는지 알려준다."""
+        tab, said = self.commands, self.last_heard[0]
+        missed = commands.pick_bare(said, tab.items, need)
+        called = tab.names(phrases)
+        if missed and not tab.on.get():
+            return "음성 명령이 꺼져 있습니다. 음성 명령 탭에서 켜 주세요."
+        if missed and called:
+            return f"이름을 먼저 불러 주세요: \"{called[0]} {missed.say}\""
+        if tab.on.get() and called and max(similarity(n, h) for n in called for h in self.last_heard) >= 0.8 > score:
+            return "이름은 들었지만 맞는 명령이 없습니다. 음성 명령 탭의 목록을 확인해 주세요."
+        return f"호출어와 비슷한 정도 {score:.0%} (기준 {need:.0%})"
 
     def show_state(self, state: str) -> None:
         text = {"loading": "음성인식을 준비하고 있습니다...",
@@ -285,7 +300,7 @@ class SettingsWindow:
             messagebox.showwarning(APP_NAME, problem, parent=self.win)
             return
         cfg = self.app.cfg
-        cfg.commands_on = self.commands.on.get()
+        cfg.commands_on, cfg.commands_bare = self.commands.on.get(), self.commands.bare.get()
         cfg.command_name, cfg.commands = self.commands.saved_name(phrase), self.commands.items
         cfg.wake_phrase, cfg.wake_aliases, cfg.stop_phrase = phrase, self.aliases, stop
         cfg.sensitivity = self.sens.get()
@@ -308,7 +323,7 @@ class CommandTab:
         self.owner, cfg = owner, owner.app.cfg
         self.items = [replace(c) for c in cfg.commands]
         f.columnconfigure(1, weight=1)
-        f.rowconfigure(3, weight=1)
+        f.rowconfigure(4, weight=1)
 
         self.on = tk.BooleanVar(f, cfg.commands_on)
         ttk.Checkbutton(f, text="음성 명령 사용", variable=self.on, command=owner._refresh_test).grid(
@@ -318,13 +333,17 @@ class CommandTab:
         ttk.Entry(f, textvariable=self.name, width=20, font=("맑은 고딕", 11)).grid(row=1, column=1, sticky="w")
         self.example = tk.StringVar(f)
         ttk.Label(f, textvariable=self.example, style="Hint.TLabel", wraplength=scaled(f, 500), justify="left").grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(2, 10))
+            row=2, column=0, columnspan=3, sticky="w", pady=(2, 6))
+        self.bare = tk.BooleanVar(f, cfg.commands_bare)
+        ttk.Checkbutton(f, text="이름 없이 말해도 실행 (다른 사람 말이나 TV 소리에도 움직일 수 있습니다)",
+                        variable=self.bare, command=self._name_changed).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
         box = ttk.Frame(f)
-        box.grid(row=3, column=0, columnspan=3, sticky="nsew")
+        box.grid(row=4, column=0, columnspan=3, sticky="nsew")
         box.columnconfigure(0, weight=1)
         box.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(box, columns=("say", "do"), show="headings", height=9, selectmode="browse")
+        self.tree = ttk.Treeview(box, columns=("say", "do"), show="headings", height=8, selectmode="browse")
         self.tree.heading("say", text="말", anchor="w")
         self.tree.heading("do", text="하는 일", anchor="w")
         self.tree.column("say", width=scaled(f, 210))
@@ -337,7 +356,7 @@ class CommandTab:
         self.tree.bind("<Delete>", lambda _e: self.remove())
 
         row = ttk.Frame(f)
-        row.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        row.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         for text, job in (("추가", self.add), ("고치기", self.edit), ("지우기", self.remove)):
             ttk.Button(row, text=text, command=job).pack(side="left", padx=(0, 6))
         ttk.Button(row, text="기본 명령으로 되돌리기", command=self.reset).pack(side="right")
@@ -347,15 +366,15 @@ class CommandTab:
 
     def _name_changed(self) -> None:
         name = self.name.get().strip() or "이름"
-        self.example.set(f"\"{name} 저장해\"처럼 이름을 먼저 부르세요. 지금 맨 앞에 있는 창에서 실행됩니다. "
-                         "Skydive가 열려 있는 동안에는 쉽니다.")
+        how = (f"\"저장해\" 또는 \"{name} 저장해\"라고 말하세요." if self.bare.get()
+               else f"\"{name} 저장해\"처럼 이름을 먼저 부르세요.")
+        self.example.set(how + " 지금 맨 앞에 있는 창에서 실행됩니다. Skydive가 열려 있는 동안에는 쉽니다.")
         self.owner._refresh_test()
 
-    def follow(self, old: str, new: str) -> None:
-        """이름을 따로 정하지 않았으면 호출어의 첫 낱말을 따라간다."""
-        first = lambda text: next(iter(text.split()), "")
-        if self.name.get().strip() == first(old):
-            self.name.set(first(new))
+    def follow(self, old: str, old_aliases: list[str], new: str, new_aliases: list[str]) -> None:
+        """이름을 따로 정하지 않았으면 호출어에서 짐작한 이름을 따라간다."""
+        if self.name.get().strip() in ("", commands.guess_name(old, old_aliases)):
+            self.name.set(commands.guess_name(new, new_aliases))
 
     def fill(self, select: int | None = None) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -389,7 +408,7 @@ class CommandTab:
             self.fill()
 
     def names(self, phrases: list[str]) -> list[str]:
-        name = self.name.get().strip() or (phrases[0].split()[0] if phrases else "")
+        name = self.name.get().strip()
         return commands.names(name, phrases[0] if phrases else "", phrases[1:]) if name else []
 
     def find(self, heard: list[str], phrases: list[str], need: float) -> tuple[Command, str] | None:
@@ -398,19 +417,24 @@ class CommandTab:
                 found = commands.pick(said, self.names(phrases), self.items, need, phrases)
                 if found:
                     return found, said
+            found = commands.pick_bare(heard[0], self.items, need) if self.bare.get() else None
+            if found:
+                return found, heard[0]
         return None
 
     def saved_name(self, phrase: str) -> str:
-        """호출어의 첫 낱말 그대로면 비워 둔다. 나중에 호출어를 바꾸면 이름도 따라 바뀐다."""
+        """짐작한 이름 그대로면 비워 둔다. 나중에 호출어를 바꾸면 이름도 따라 바뀐다."""
         name = self.name.get().strip()
-        return "" if name == phrase.split()[0] else name
+        return "" if name == commands.guess_name(phrase, self.owner.aliases) else name
 
     def problem(self, phrase: str, stop: str) -> str | None:
         if not self.on.get():
             return None
-        name = self.name.get().strip() or phrase.split()[0]
+        name = self.name.get().strip()
         if commands.say_problem(name, []):
-            return "부르는 이름은 한글 두 글자 이상으로 적어 주세요."
+            return "명령 앞에 부를 이름을 한글 두 글자 이상으로 적어 주세요. (예: 코비야)"
+        if "".join(name.split()) == "".join(phrase.split()):
+            return "부르는 이름이 호출어와 똑같으면 명령을 구별할 수 없습니다. 이름만 적어 주세요. (예: 코비야)"
         for other in filter(None, (phrase, stop)):
             for c in self.items:
                 full = f"{name} {c.say}"

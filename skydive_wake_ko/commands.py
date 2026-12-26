@@ -59,21 +59,53 @@ def clean(raw: object) -> list[Command] | None:
     return out
 
 
+def guess_name(wake_phrase: str, wake_aliases: list[str] = ()) -> str:
+    """호출어에서 부르는 이름을 짐작한다. 짐작할 수 없으면 빈 글자.
+
+    "코비야 일하자"처럼 띄어 썼으면 첫 낱말이다. "코비야일하자"처럼 붙여 썼으면
+    목소리 등록 때 나뉘어 들린 모양을 보고, 그것도 없으면 부르는 말 "아/야"에서 끊는다.
+    """
+    words = wake_phrase.split()
+    if len(words) != 1:
+        return words[0] if words else ""
+    word = words[0]
+    for alias in wake_aliases:
+        parts = alias.split()
+        size = len(parts[0]) if len(parts) > 1 else 0
+        if 2 <= size <= len(word) - 2 and similarity(word[:size], parts[0]) >= 0.6:
+            return word[:size]
+    for i in range(1, len(word) - 2):
+        if word[i] in "아야":
+            return word[:i + 1]
+    return ""
+
+
 def names(name: str, wake_phrase: str, wake_aliases: list[str]) -> list[str]:
     """부르는 이름과, 목소리 등록 때 그 이름이 들린 모양들."""
     out = [name.strip()]
     size = len(name.split())
-    if size and wake_phrase.split()[:size] == name.split():
+    if size and "".join(wake_phrase.split()).startswith("".join(name.split())):
         for alias in wake_aliases:
-            heard = " ".join(alias.split()[:size])
-            if heard not in out and similarity(name, heard) >= 0.6:
+            words = alias.split()
+            heard = " ".join(words[:size])
+            if len(words) > size and heard not in out and similarity(name, heard) >= 0.6:
                 out.append(heard)
     return [n for n in out if n]
 
 
+def _best(scored: list[tuple[float, Command]]) -> Command | None:
+    """1등이 뚜렷할 때만 고른다."""
+    if not scored:
+        return None
+    scored.sort(key=lambda s: s[0], reverse=True)
+    if len(scored) > 1 and scored[0][0] - scored[1][0] < MARGIN:
+        return None
+    return scored[0][1]
+
+
 def pick(heard: str, called: list[str], commands: list[Command], threshold: float,
          rivals: list[str] = ()) -> Command | None:
-    """들린 말에 맞는 명령 하나. 애매하면 None.
+    """"이름 + 명령"으로 들린 말에 맞는 명령 하나. 애매하면 None.
 
     이름이 같이 들려야 하고, 명령 부분만 따로 봐도 충분히 비슷해야 한다.
     rivals는 호출어처럼 명령과 겨룰 다른 말이다.
@@ -86,15 +118,16 @@ def pick(heard: str, called: list[str], commands: list[Command], threshold: floa
         part = similarity(command.say, heard)
         if whole >= threshold and part >= threshold - 0.05:
             scored.append((whole + part, command))
-    if not scored:
+    if scored and rivals and best_score(list(rivals), heard) * 2 >= max(s for s, _ in scored):
         return None
-    scored.sort(key=lambda s: s[0], reverse=True)
-    top = scored[0][0]
-    if len(scored) > 1 and top - scored[1][0] < MARGIN:
-        return None
-    if rivals and best_score(list(rivals), heard) * 2 >= top:
-        return None
-    return scored[0][1]
+    return _best(scored)
+
+
+def pick_bare(heard: str, commands: list[Command], threshold: float) -> Command | None:
+    """이름 없이 명령만 말했을 때. 대화에 섞인 말에 반응하지 않게 명령과 길이까지 비슷해야 한다."""
+    threshold = max(threshold, 0.85)
+    scored = [(best_score([c.say], heard, max_extra=0.25), c) for c in commands]
+    return _best([(s, c) for s, c in scored if s >= threshold])
 
 
 def say_problem(say: str, others: list[str]) -> str | None:
