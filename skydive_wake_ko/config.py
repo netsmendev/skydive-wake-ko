@@ -48,6 +48,14 @@ class Config:
     def called_names(self) -> list[str]:
         return commands.names(self.called, self.wake_phrase, self.wake_aliases) if self.called else []
 
+    @property
+    def hints(self) -> list[str]:
+        """음성인식에 미리 알려줄 말"""
+        found = [self.wake_phrase, self.stop_phrase]
+        if self.commands_on:
+            found += [self.called, *(c.say for c in self.commands)]
+        return [p for p in found if p.strip()]
+
 
 def config_dir() -> Path:
     if os.environ.get("SKYDIVE_WAKE_HOME"):

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from . import APP_NAME, __version__, commands
 from .commands import KINDS, MOUSE, Command
 from .config import SENSITIVITY
-from .match import best_score, phrase_hint, phrase_problem, similarity, usable_alias
+from .match import best_score, jamo, phrase_hint, phrase_problem, similarity, usable_alias
 
 if TYPE_CHECKING:
     from .app import App
@@ -166,6 +166,7 @@ class SettingsWindow:
         test.grid(row=1, column=0, sticky="ew")
         ttk.Label(test, text="지금 말해 보세요", style="Head.TLabel").pack(anchor="w")
         self.last_heard: list[str] = []
+        self.quiet = False
         self.heard = tk.StringVar(win)
         self.result = ttk.Label(test, textvariable=self.heard, wraplength=scaled(win, 540), justify="left")
         self.result.pack(anchor="w", pady=(6, 2))
@@ -191,12 +192,22 @@ class SettingsWindow:
         phrase = self.phrase.get().strip()
         problem = phrase_problem(phrase)
         self.phrase_note.set(problem or phrase_hint(phrase))
-        if phrase != self.alias_phrase:      # 호출어를 바꾸면 예전 목소리 등록은 버린다
+        if jamo(phrase) == jamo(self.alias_phrase):     # 띄어쓰기만 바꿨으면 목소리 등록을 그대로 쓴다
+            self.commands.follow(self.alias_phrase, self.aliases, phrase, self.aliases)
+            self.alias_phrase = phrase
+        else:                                           # 다른 호출어면 예전 목소리 등록은 버린다
             self.commands.follow(self.alias_phrase, self.aliases, phrase, [])
             self.aliases, self.alias_phrase, self.enroll_left = [], phrase, 0
         self.enroll_btn.state(["disabled" if problem or self.enroll_left else "!disabled"])
         self._enroll_text()
         self._refresh_test()
+        self.update_hints()
+
+    def update_hints(self) -> None:
+        """저장하기 전이라도 지금 적은 말로 시험해 볼 수 있게 한다."""
+        tab = self.commands
+        self.app.listener.hints = [p for p in [self.phrase.get().strip(), self.stop.get().strip(),
+                                               tab.name.get().strip(), *(c.say for c in tab.items)] if p]
 
     def _enroll_text(self, extra: str = "") -> None:
         if self.enroll_left:
@@ -212,9 +223,12 @@ class SettingsWindow:
         self.enroll_btn.state(["disabled"])
         self._enroll_text()
 
-    def on_heard(self, heard: list[str]) -> None:
+    def on_heard(self, heard: list[str], quiet: bool = False) -> None:
         """heard: 들린 말 그대로와, 바로 앞말까지 이어 붙인 것"""
-        self.last_heard = heard
+        self.last_heard, self.quiet = heard, quiet
+        if self.commands.learning:
+            self.commands.on_heard(heard[0])
+            return
         if self.enroll_left:
             phrase = self.phrase.get().strip()
             text = next((h for h in heard if usable_alias(phrase, h)), None)
@@ -248,6 +262,8 @@ class SettingsWindow:
                 text = f"Skydive가 켜집니다  ·  들린 말: {said}"
             else:
                 text = f"반응하지 않습니다  ·  들린 말: {self.last_heard[0]}\n{self._why_not(phrases, score, need)}"
+        if self.quiet:
+            text += "\n목소리가 작게 들어옵니다. 마이크에 가까이 말하거나 윈도우에서 마이크 볼륨을 올려 주세요."
         self.heard.set(text)
         self.result.configure(foreground="#15803d" if hit else "#b45309")
 
@@ -313,6 +329,7 @@ class SettingsWindow:
 
     def close(self) -> None:
         self.app.settings = None
+        self.app.listener.hints = self.app.cfg.hints
         self.win.destroy()
 
 
@@ -321,7 +338,9 @@ class CommandTab:
 
     def __init__(self, owner: SettingsWindow, f: ttk.Frame) -> None:
         self.owner, cfg = owner, owner.app.cfg
-        self.items = [replace(c) for c in cfg.commands]
+        self.items = [replace(c, heard=list(c.heard)) for c in cfg.commands]
+        self.learning: Command | None = None        # 목소리를 등록하고 있는 명령
+        self.learn_left = 0
         f.columnconfigure(1, weight=1)
         f.rowconfigure(4, weight=1)
 
@@ -358,8 +377,10 @@ class CommandTab:
         row = ttk.Frame(f)
         row.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         for text, job in (("추가", self.add), ("고치기", self.edit), ("지우기", self.remove)):
-            ttk.Button(row, text=text, command=job).pack(side="left", padx=(0, 6))
-        ttk.Button(row, text="기본 명령으로 되돌리기", command=self.reset).pack(side="right")
+            ttk.Button(row, text=text, command=job, width=8).pack(side="left", padx=(0, 6))
+        self.learn_btn = ttk.Button(row, text="내 목소리 등록", command=self.learn)
+        self.learn_btn.pack(side="left")
+        ttk.Button(row, text="기본값으로", command=self.reset).pack(side="right")
         self.fill()
         self.name.trace_add("write", lambda *_: self._name_changed())
         self._name_changed()
@@ -370,6 +391,8 @@ class CommandTab:
                else f"\"{name} 저장해\"처럼 이름을 먼저 부르세요.")
         self.example.set(how + " 지금 맨 앞에 있는 창에서 실행됩니다. Skydive가 열려 있는 동안에는 쉽니다.")
         self.owner._refresh_test()
+        if hasattr(self.owner, "commands"):
+            self.owner.update_hints()
 
     def follow(self, old: str, old_aliases: list[str], new: str, new_aliases: list[str]) -> None:
         """이름을 따로 정하지 않았으면 호출어에서 짐작한 이름을 따라간다."""
@@ -379,7 +402,7 @@ class CommandTab:
     def fill(self, select: int | None = None) -> None:
         self.tree.delete(*self.tree.get_children())
         for i, c in enumerate(self.items):
-            self.tree.insert("", "end", iid=str(i), values=(c.say, c.describe()))
+            self.tree.insert("", "end", iid=str(i), values=(c.say + ("  (내 목소리)" if c.heard else ""), c.describe()))
         if select is not None and self.items:
             iid = str(max(0, min(select, len(self.items) - 1)))
             self.tree.selection_set(iid)
@@ -389,20 +412,60 @@ class CommandTab:
         chosen = self.tree.selection()
         return int(chosen[0]) if chosen else None
 
+    def learn(self) -> None:
+        """고른 명령을 세 번 듣고, 들린 모양을 함께 기억한다."""
+        if self.learning:
+            self.stop_learning("등록을 그만두었습니다.")
+            return
+        i = self._selected()
+        if i is None:
+            messagebox.showinfo(APP_NAME, "목록에서 명령을 먼저 골라 주세요.", parent=self.owner.win)
+            return
+        self.learning, self.learn_left = self.items[i], ENROLL_COUNT
+        self.learning.heard.clear()
+        self.learn_btn.configure(text="그만두기")
+        self._learn_text()
+
+    def _learn_text(self, extra: str = "") -> None:
+        self.owner.heard.set(f"{extra} \"{self.learning.say}\"라고 말하세요. {self.learn_left}번 남았습니다.".strip())
+        self.owner.result.configure(foreground="#1d4ed8")
+
+    def on_heard(self, text: str) -> None:
+        problem = commands.learn(self.learning, text, self.names([self.owner.phrase.get().strip()]), self.items)
+        self.owner.app.memory.clear()
+        if problem:
+            self._learn_text(problem)
+            return
+        self.learn_left -= 1
+        if self.learn_left:
+            self._learn_text(f"들린 말: {text}")
+        else:
+            extra = ", ".join(self.learning.heard)
+            self.stop_learning(f"\"{self.learning.say}\" 등록이 끝났습니다. "
+                               + (f"이렇게 들려도 알아듣습니다: {extra}" if extra else "지금도 정확히 들립니다."))
+
+    def stop_learning(self, text: str) -> None:
+        index = next((i for i, c in enumerate(self.items) if c is self.learning), None)
+        self.learning = None
+        self.learn_btn.configure(text="내 목소리 등록")
+        self.fill(index)
+        self.owner.heard.set(text)
+        self.owner.result.configure(foreground="#15803d")
+
     def add(self) -> None:
         CommandDialog(self, None)
 
     def edit(self) -> None:
-        if (i := self._selected()) is not None:
+        if not self.learning and (i := self._selected()) is not None:
             CommandDialog(self, i)
 
     def remove(self) -> None:
-        if (i := self._selected()) is not None:
+        if not self.learning and (i := self._selected()) is not None:
             del self.items[i]
             self.fill(i)
 
     def reset(self) -> None:
-        if messagebox.askyesno(APP_NAME, "직접 추가하거나 고친 명령이 사라집니다. 기본 명령으로 되돌릴까요?",
+        if not self.learning and messagebox.askyesno(APP_NAME, "직접 추가하거나 고친 명령이 사라집니다. 기본 명령으로 되돌릴까요?",
                                parent=self.owner.win):
             self.items = commands.defaults()
             self.fill()
@@ -568,10 +631,13 @@ class CommandDialog:
             messagebox.showwarning(APP_NAME, problem, parent=self.win)
             return
         command = Command(say, kind, value)
+        if self.index is not None and self.tab.items[self.index].say == say:
+            command.heard = self.tab.items[self.index].heard
         if self.index is None:
             self.tab.items.append(command)
             self.tab.fill(len(self.tab.items) - 1)
         else:
             self.tab.items[self.index] = command
             self.tab.fill(self.index)
+        self.tab.owner.update_hints()
         self.win.destroy()

@@ -14,7 +14,9 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 RATE = 16000
-MODEL_FILES = ["encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt", "silero_vad.onnx"]
+MODEL_FILES = ["encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt", "bpe.vocab",
+               "silero_vad.onnx"]
+QUIET = 0.05        # 말소리의 가장 큰 값이 이보다 작으면 마이크 소리가 작은 것으로 본다
 
 
 def model_dir() -> Path:
@@ -35,7 +37,13 @@ class Recognizer:
         d = model_dir()
         self._asr = so.OfflineRecognizer.from_transducer(
             encoder=str(d / "encoder.int8.onnx"), decoder=str(d / "decoder.onnx"),
-            joiner=str(d / "joiner.int8.onnx"), tokens=str(d / "tokens.txt"), num_threads=2)
+            joiner=str(d / "joiner.int8.onnx"), tokens=str(d / "tokens.txt"), num_threads=2,
+            decoding_method="modified_beam_search", max_active_paths=4,
+            modeling_unit="bpe", bpe_vocab=str(d / "bpe.vocab"), hotwords_score=4.0)
+        pieces = (line.split("\t")[0] for line in (d / "bpe.vocab").read_text("utf-8").splitlines())
+        self._letters = {p for p in pieces if len(p) == 1}
+        self._hints = ""
+        self.level = 0.0        # 마지막 말소리의 크기(0~1)
         cfg = so.VadModelConfig()
         cfg.silero_vad.model = str(d / "silero_vad.onnx")
         cfg.silero_vad.threshold = 0.5
@@ -47,9 +55,21 @@ class Recognizer:
         self._window = cfg.silero_vad.window_size
         self.reset()
 
+    def set_hints(self, phrases: list[str]) -> None:
+        """자주 나올 말을 알려주면 비슷한 소리 가운데 그 말을 먼저 고른다.
+
+        모델이 모르는 글자가 하나라도 섞이면 힌트 전체가 무시되므로, 그런 말은 뺀다.
+        """
+        known = (" ".join("".join(c for c in p if c.isalnum() or c == " ").split()) for p in phrases)
+        self._hints = "/".join(dict.fromkeys(
+            p for p in known if p and all(c in self._letters for c in p.replace(" ", ""))))
+
     def text(self, samples: np.ndarray) -> str:
+        self.level = float(np.abs(samples).max()) if len(samples) else 0.0
+        if self.level > 1e-4:       # 작은 목소리는 키워서 듣는다
+            samples = samples * min(20.0, 0.5 / self.level)
         pad = np.zeros(int(RATE * 0.3), dtype=np.float32)
-        stream = self._asr.create_stream()
+        stream = self._asr.create_stream(hotwords=self._hints) if self._hints else self._asr.create_stream()
         stream.accept_waveform(RATE, np.concatenate([pad, samples, pad]))
         self._asr.decode_stream(stream)
         return stream.result.text.strip()
@@ -111,11 +131,12 @@ def input_devices() -> list[str]:
 class Listener(threading.Thread):
     """마이크를 계속 듣고 들린 말을 on_text로 넘긴다. 연결이 끊기면 다시 연결한다."""
 
-    def __init__(self, on_text: Callable[[str], None], on_state: Callable[[str], None],
+    def __init__(self, on_text: Callable[[str, float], None], on_state: Callable[[str], None],
                  on_tick: Callable[[bool], None]) -> None:
         super().__init__(daemon=True, name="listener")
         self.on_text, self.on_state, self.on_tick = on_text, on_state, on_tick
         self.device = ""
+        self.hints: list[str] = []
         self._quit = threading.Event()
         self._reopen = threading.Event()
         self._on = threading.Event()
@@ -147,6 +168,7 @@ class Listener(threading.Thread):
             log.exception("음성인식 모델을 열지 못함")
             self.on_state("model_error")
             return
+        hints: list[str] | None = None
         last_error = ""
         while not self._quit.is_set():
             if not self._on.is_set():
@@ -171,8 +193,11 @@ class Listener(threading.Thread):
                         log.info("마이크가 다시 연결됨")
                         last_error = ""
                     while not (self._quit.is_set() or self._reopen.is_set() or not self._on.is_set()):
+                        if hints is not self.hints:
+                            hints = self.hints
+                            rec.set_hints(hints)
                         for heard in rec.feed(chunks.get(timeout=3)):
-                            self.on_text(heard)
+                            self.on_text(heard, rec.level)
                         self.on_tick(rec.speaking)
             except Exception as exc:  # 마이크 없음, 뽑힘, 권한 꺼짐, 소리 끊김
                 if repr(exc) != last_error:     # 같은 오류로 기록이 가득 차지 않게

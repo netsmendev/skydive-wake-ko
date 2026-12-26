@@ -3,7 +3,7 @@ import json
 import pytest
 
 from skydive_wake_ko import config
-from skydive_wake_ko.commands import Command, clean, defaults, guess_name, names, pick, pick_bare, say_problem
+from skydive_wake_ko.commands import Command, clean, defaults, guess_name, learn, names, pick, pick_bare, say_problem
 from skydive_wake_ko.match import Memory
 
 D = defaults()
@@ -59,6 +59,17 @@ def test_bare_commands():
     for heard in ["", "메뉴판 보여줘", "단무지 다른 거 보여줘", "불 꺼", "저장했어", "이거 복사해 와", "다음 곡 뭐야",
                   "창문 내려줘", "코비야 일하자", "어제 말한 것 좀 저장해"]:
         assert pick_bare(heard, D, 0.77) is None, heard
+
+
+def test_learn_rejects_dangerous_forms():
+    own = defaults()
+    sound_off = next(c for c in own if c.say == "소리 꺼")
+    assert learn(sound_off, "코비야 소리 거.", ["코비야"], own) is None and sound_off.heard == ["소리 거"]
+    assert learn(sound_off, "소리 키워", ["코비야"], own) and learn(sound_off, "꺼", ["코비야"], own)
+    assert learn(sound_off, "코비야", ["코비야"], own) and sound_off.heard == ["소리 거"]
+    assert pick_bare("소리 거", own, 0.85) is sound_off
+    raw = json.loads(json.dumps([{"say": "소리 꺼", "kind": "keys", "value": "volume_mute", "heard": ["소리 거", 3]}]))
+    assert clean(raw)[0].heard == ["소리 거"]
 
 
 def test_memory_joins_only_recent_short_speech():

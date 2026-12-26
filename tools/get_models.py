@@ -1,6 +1,7 @@
-"""음성인식 모델을 받아 models 폴더에 넣는다 (약 330MB를 받아 필요한 86MB만 남김)."""
+"""음성인식 모델을 받아 models 폴더에 넣는다 (약 330MB를 받아 필요한 87MB만 남김)."""
 
 import hashlib
+import struct
 import sys
 import tarfile
 import tempfile
@@ -18,6 +19,8 @@ FILES = {
         "eb654db1ea2cc9d63474855f65958b6059084692a9f2eb4f3812aceb1e416a20"),
     "tokens.txt": ("tokens.txt",
         "016bdf0965029263b7ad01b742366ee542ef0bef38261510e8176ff6f2e9e668"),
+    "bpe.vocab": ("bpe.model",
+        "4dbdff57db7b1e00e8feba8637dec4d2606221f614ce44336c04fd20b07f4c0f"),
     "silero_vad.onnx": ("",
         "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"),
 }
@@ -30,6 +33,42 @@ def sha(path: Path) -> str:
         while block := f.read(1 << 20):
             h.update(block)
     return h.hexdigest()
+
+
+def bpe_vocab(model: bytes) -> bytes:
+    """SentencePiece 모델에서 조각과 점수만 뽑는다. 음성인식에 힌트를 줄 때 필요하다."""
+    def varint(data: bytes, i: int) -> tuple[int, int]:
+        value = shift = 0
+        while True:
+            value |= (data[i] & 0x7F) << shift
+            shift, i = shift + 7, i + 1
+            if data[i - 1] < 0x80:
+                return value, i
+
+    def items(data: bytes):
+        i = 0
+        while i < len(data):
+            tag, i = varint(data, i)
+            kind = tag & 7
+            if kind == 2:
+                size, i = varint(data, i)
+                yield tag >> 3, data[i:i + size]
+                i += size
+            elif kind == 5:
+                yield tag >> 3, data[i:i + 4]
+                i += 4
+            elif kind == 1:
+                i += 8
+            else:
+                _, i = varint(data, i)
+
+    lines = []
+    for field, piece in items(model):
+        if field == 1:
+            parts = dict(items(piece))
+            score = struct.unpack("<f", parts.get(2, bytes(4)))[0]
+            lines.append(f"{parts[1].decode('utf-8')}\t{score}\n")
+    return "".join(lines).encode("utf-8")
 
 
 def main() -> int:
@@ -46,7 +85,8 @@ def main() -> int:
             for name, (source, _) in FILES.items():
                 if source:
                     with tar.extractfile(f"{NAME}/{source}") as src:
-                        (OUT / name).write_bytes(src.read())
+                        data = src.read()
+                    (OUT / name).write_bytes(bpe_vocab(data) if name == "bpe.vocab" else data)
     bad = [n for n, (_, digest) in FILES.items() if sha(OUT / n) != digest]
     for n in bad:
         (OUT / n).unlink()
