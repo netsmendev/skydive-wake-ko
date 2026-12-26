@@ -1,4 +1,5 @@
 """윈도우에서만: 가짜 Skydive를 열어 열기 -> 마이크 키 -> 닫기까지 실제 창으로 확인한다."""
+import gc
 import os
 import shutil
 import subprocess
@@ -44,6 +45,8 @@ def app(monkeypatch, tmp_path):
     a.mic_state = "ready"
     yield a
     a.root.destroy()
+    a.root = None
+    gc.collect()        # 창은 만든 스레드에서 정리한다
 
 
 def pump(a, until, seconds=15):
@@ -239,12 +242,63 @@ def test_name_for_phrase_without_spaces(app, monkeypatch, tmp_path):
     assert saved.called == "헤이" and saved.commands_bare and app.settings is None
 
 
+def test_command_voice_enrollment(app, monkeypatch, tmp_path):
+    app.open_settings()
+    s, tab = app.settings, app.settings.commands
+    index = next(i for i, c in enumerate(tab.items) if c.say == "다음 곡")
+    app.on_heard("다음 고")
+    tab.tree.selection_set(str(index))
+    tab.learn()
+    assert "3번 남았습니다" in s.heard.get()
+    app.on_heard("짜장면 하나 주세요")                 # 전혀 다른 말은 건너뛴다
+    assert "건너뛰었습니다" in s.heard.get() and tab.learn_left == 3
+    for heard in ("코비야 다음 꼭", "담 곡.", "다음 곡"):
+        app.on_heard(heard)
+    assert tab.learning is None and tab.items[index].heard == ["다음 꼭", "담 곡"]
+    assert "(내 목소리)" in tab.tree.item(str(index), "values")[0]
+    app.on_heard("담 곡")
+    tab.bare.set(True)
+    s._refresh_test()
+    assert "명령 실행: 다음 곡" in s.heard.get()
+    s.save()
+    saved = config.load(tmp_path / "config.json")
+    assert next(c for c in saved.commands if c.say == "다음 곡").heard == ["다음 꼭", "담 곡"]
+    assert commands_default_untouched()
+
+
+def commands_default_untouched():
+    from skydive_wake_ko.commands import defaults
+
+    return all(not c.heard for c in defaults())
+
+
+def test_space_only_change_keeps_enrolled_voice(app):
+    app.cfg.wake_phrase, app.cfg.wake_aliases = "코비야일하자", ["코비아 일하자"]
+    app.open_settings()
+    s = app.settings
+    s.phrase.set("코비야 일하자")
+    assert s.aliases == ["코비아 일하자"] and s.commands.name.get() == "코비야"
+    s.phrase.set("다백아 일어나")
+    assert s.aliases == [] and s.commands.name.get() == "다백아"
+    assert "다백아 일어나" in app.listener.hints        # 저장 전에도 새 말로 시험할 수 있다
+    s.close()
+    assert "코비야일하자" in app.listener.hints
+
+
+def test_quiet_voice_is_pointed_out(app):
+    app.open_settings()
+    app.on_heard("코비야 일하자", 0.02)
+    assert "작게 들어옵니다" in app.settings.heard.get()
+    app.on_heard("코비야 일하자", 0.3)
+    assert "작게" not in app.settings.heard.get()
+
+
 @pytest.mark.parametrize("percent", [100, 150])
 def test_settings_fit_on_small_laptop(app, percent):
     """1920x1080에 배율 150%면 쓸 수 있는 높이가 약 670이다. 제목 줄을 빼고도 저장 버튼이 보여야 한다."""
     app.root.tk.call("tk", "scaling", 96 * percent / 100 / 72)
     app.open_settings()
-    app.on_heard("다른 창 보여줘")                # 이유까지 두 줄로 나올 때
+    app.on_heard("다른 창 보여줘", 0.01)          # 이유와 안내까지 세 줄로 나올 때
     app.root.update()
     win = app.settings.win
     scale = win.winfo_fpixels("1i") / 96

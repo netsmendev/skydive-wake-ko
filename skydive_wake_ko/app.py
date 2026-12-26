@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from . import APP_NAME, commands, config, skydive
-from .engine import Listener, input_devices
+from .engine import QUIET, Listener, input_devices
 from .match import Memory, best_score
 from .ui import SettingsWindow, tray_image
 
@@ -47,10 +47,11 @@ class App:
         self.autostart = skydive.autostart_enabled()
         self.icon = self._make_tray() if tray else None
         self.listener = Listener(
-            on_text=lambda t: self.events.put(("heard", t)),
+            on_text=lambda t, level: self.events.put(("heard", t, level)),
             on_state=lambda s: self.events.put(("mic", s)),
             on_tick=self._tick)
         self.listener.device = self.cfg.microphone
+        self.listener.hints = self.cfg.hints
 
     # --- 트레이 ---
     def _make_tray(self):
@@ -105,12 +106,12 @@ class App:
         if speaking:
             self.last_voice = time.monotonic()
 
-    def on_heard(self, text: str) -> None:
+    def on_heard(self, text: str, level: float = 1.0) -> None:
         """들린 말은 비교만 하고 버린다. 파일이나 로그에 남기지 않는다."""
         self.last_voice = now = time.monotonic()
         heard = self.memory.join(text, now)
         if self.settings:
-            self.settings.on_heard(heard)
+            self.settings.on_heard(heard, quiet=level < QUIET)
             return
         if self.busy or now - self.last_action < COOLDOWN:
             return
@@ -229,6 +230,7 @@ class App:
             else:
                 messagebox.showwarning(APP_NAME, "자동 실행 설정을 바꾸지 못했습니다. 나머지 설정은 저장했습니다.")
         self.listener.set_device(self.cfg.microphone)
+        self.listener.hints = self.cfg.hints
         self.refresh()
         return True
 
@@ -236,7 +238,7 @@ class App:
     def handle(self, event: tuple) -> None:
         name = event[0]
         if name == "heard":
-            self.on_heard(event[1])
+            self.on_heard(event[1], event[2])
         elif name == "mic":
             changed, self.mic_state = self.mic_state != event[1], event[1]
             if self.settings:

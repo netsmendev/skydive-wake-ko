@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from .match import best_score, similarity, syllables
+from .match import best_score, jamo, similarity, syllables
 
 KINDS = {"keys": "단축키 누르기", "mouse": "마우스", "open": "열기 (프로그램, 파일, 주소)", "lock": "화면 잠그기"}
 MOUSE = {"click": "클릭", "double": "두 번 클릭", "right": "오른쪽 클릭",
          "up": "위로 스크롤", "down": "아래로 스크롤"}
 MEDIA = {"volume_up": "소리 크게", "volume_down": "소리 작게", "volume_mute": "소리 끄기/켜기",
          "play_pause": "재생/멈춤", "next_track": "다음 곡", "prev_track": "이전 곡"}
+BARE_EASIER = 0.07  # 이름이 없으면 짧아서 점수가 낮게 나오므로 기준을 이만큼 낮춘다
 MARGIN = 0.04       # 1등과 2등이 이만큼도 차이 나지 않으면 실행하지 않는다
 TOO_CLOSE = 0.80    # 등록할 때 이보다 비슷한 말은 받지 않는다
 
@@ -20,6 +21,11 @@ class Command:
     say: str
     kind: str
     value: str = ""
+    heard: list[str] = field(default_factory=list)      # 목소리 등록 때 이 명령이 들린 모양들
+
+    @property
+    def forms(self) -> list[str]:
+        return [self.say, *self.heard]
 
     def describe(self) -> str:
         if self.kind == "mouse":
@@ -55,7 +61,9 @@ def clean(raw: object) -> list[Command] | None:
     for item in raw:
         if (isinstance(item, dict) and item.get("kind") in KINDS and isinstance(item.get("say"), str)
                 and isinstance(item.get("value", ""), str) and item["say"].strip()):
-            out.append(Command(item["say"].strip(), item["kind"], item.get("value", "")))
+            heard = item.get("heard", [])
+            heard = [h for h in heard if isinstance(h, str) and h.strip()] if isinstance(heard, list) else []
+            out.append(Command(item["say"].strip(), item["kind"], item.get("value", ""), heard))
     return out
 
 
@@ -114,8 +122,8 @@ def pick(heard: str, called: list[str], commands: list[Command], threshold: floa
         return None
     scored = []
     for command in commands:
-        whole = best_score([f"{n} {command.say}" for n in called], heard, max_extra=0.6)
-        part = similarity(command.say, heard)
+        whole = best_score([f"{n} {form}" for n in called for form in command.forms], heard, max_extra=0.6)
+        part = max(similarity(form, heard) for form in command.forms)
         if whole >= threshold and part >= threshold - 0.05:
             scored.append((whole + part, command))
     if scored and rivals and best_score(list(rivals), heard) * 2 >= max(s for s, _ in scored):
@@ -125,8 +133,8 @@ def pick(heard: str, called: list[str], commands: list[Command], threshold: floa
 
 def pick_bare(heard: str, commands: list[Command], threshold: float) -> Command | None:
     """이름 없이 명령만 말했을 때. 대화에 섞인 말에 반응하지 않게 명령과 길이까지 비슷해야 한다."""
-    threshold = max(threshold, 0.85)
-    scored = [(best_score([c.say], heard, max_extra=0.25), c) for c in commands]
+    threshold -= BARE_EASIER
+    scored = [(best_score(c.forms, heard, max_extra=0.25), c) for c in commands]
     return _best([(s, c) for s, c in scored if s >= threshold])
 
 
@@ -139,4 +147,22 @@ def say_problem(say: str, others: list[str]) -> str | None:
     for other in others:
         if min(similarity(say, other), similarity(other, say)) >= TOO_CLOSE:
             return f"\"{other}\"와 소리가 너무 비슷합니다. 다르게 정해 주세요."
+    return None
+
+
+def learn(command: Command, text: str, called: list[str], commands: list[Command]) -> str | None:
+    """목소리 등록 때 들린 말을 이 명령의 다른 모양으로 더한다. 쓸 수 없으면 이유를 돌려준다."""
+    words = "".join(c if c.isalnum() else " " for c in text).split()
+    size = max((len(n.split()) for n in called), default=0)
+    if called and len(words) > size and max(similarity(n, " ".join(words[:size])) for n in called) >= 0.7:
+        words = words[size:]        # "코비야 저장해"라고 했으면 "저장해"만 남긴다
+    heard = " ".join(words)
+    want, got = len(jamo(command.say)), len(jamo(heard))
+    if syllables(heard) < 2 or not 0.6 * want <= got <= 1.5 * want or best_score(command.forms, heard) < 0.45:
+        return f"\"{text}\"로 들려서 건너뛰었습니다."
+    for other in commands:
+        if other is not command and best_score(other.forms, heard) >= TOO_CLOSE - 0.05:
+            return f"\"{heard}\"는 \"{other.say}\"와 비슷해서 건너뛰었습니다."
+    if heard not in command.forms:
+        command.heard.append(heard)
     return None

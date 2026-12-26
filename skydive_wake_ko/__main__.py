@@ -23,6 +23,7 @@ def self_test(folder: str, out: str) -> int:
 
     rec, lines, wrong = Recognizer(), [], 0
     phrases = (Path(folder) / "phrases.txt").read_text("utf-8").splitlines()
+    rec.set_hints([*phrases, *config.Config().hints])
     for path in sorted(Path(folder).glob("*.wav")):
         with wave.open(str(path)) as w:
             assert w.getframerate() == RATE and w.getnchannels() == 1
