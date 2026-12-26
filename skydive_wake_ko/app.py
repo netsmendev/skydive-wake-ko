@@ -16,6 +16,8 @@ from .ui import SettingsWindow, tray_image
 
 log = logging.getLogger(__name__)
 COOLDOWN = 3.0
+WARN_BEFORE = 15      # 자동으로 닫기 몇 초 전에 알릴지
+LONGEST_QUIET = 1800  # 움직임이 있어도 말이 이만큼(초) 없으면 잊은 것으로 보고 닫는다
 
 PROBLEMS = {
     "no_window": "Skydive를 열지 못했습니다. ChatGPT 앱에서 Skydive를 한 번 직접 열어 설정을 마쳐 주세요.",
@@ -38,6 +40,9 @@ class App:
         self.last_voice = 0.0
         self.last_action = 0.0
         self.memory = Memory()
+        self.warned = False       # 곧 닫는다고 알렸는지
+        self.told_resting = False # Skydive를 쓰는 동안 명령을 쉰다고 알렸는지
+        self.told_name = False    # 이름을 먼저 부르라고 알렸는지
         self.can_autostart = skydive.is_admin() and skydive.installed_safely()
         self.autostart = skydive.autostart_enabled()
         self.icon = self._make_tray() if tray else None
@@ -67,7 +72,7 @@ class App:
 
     def status_text(self) -> str:
         return {"ready": f"대기 중: \"{self.cfg.wake_phrase}\"" if self.cfg.wake_phrase else "호출어를 정해 주세요",
-                "session": "Skydive 사용 중", "paused": "멈춤", "loading": "준비 중",
+                "session": "Skydive 사용 중 (음성 명령은 쉼)", "paused": "멈춤", "loading": "준비 중",
                 "mic_error": "마이크를 쓸 수 없음", "model_error": "음성인식 파일 없음"}[self.state]
 
     def refresh(self) -> None:
@@ -112,7 +117,10 @@ class App:
         if self.session:
             # Skydive가 듣는 동안에는 명령을 두 번 처리하지 않게 닫는 말만 본다
             if self.cfg.stop_phrase and self._score([self.cfg.stop_phrase], heard) >= self.cfg.threshold:
-                self._run(self._close)
+                self._run(lambda: self._close("닫는 말"))
+            elif not self.told_resting and self.find_command(heard):
+                self.told_resting = True
+                self.notify("Skydive가 열려 있는 동안에는 음성 명령을 쉽니다. Skydive를 닫으면 다시 됩니다.")
             return
         command = self.find_command(heard)
         if command:
@@ -123,6 +131,12 @@ class App:
             self.memory.clear()
             self.beep(880)
             self._run(self._open)
+        elif self.cfg.commands_on and self.cfg.called and not self.told_name:
+            missed = commands.pick_bare(heard[0], self.cfg.commands, self.cfg.threshold)
+            if missed:
+                self.told_name = True
+                self.notify(f"\"{self.cfg.called} {missed.say}\"처럼 이름을 먼저 불러 주세요. "
+                            "이름 없이 쓰려면 설정의 음성 명령에서 켤 수 있습니다.")
 
     @staticmethod
     def _score(phrases: list[str], heard: list[str]) -> float:
@@ -135,6 +149,8 @@ class App:
                 found = commands.pick(said, cfg.called_names, cfg.commands, cfg.threshold, cfg.wake_phrases)
                 if found:
                     return found
+            if cfg.commands_bare:
+                return commands.pick_bare(heard[0], cfg.commands, cfg.threshold)
         return None
 
     def _run(self, job) -> None:
@@ -151,6 +167,7 @@ class App:
 
     def _open(self) -> tuple:
         result = skydive.open_skydive(self.cfg.open_method, self.cfg.open_hotkey, self.cfg.voice_hotkey)
+        log.info("Skydive 열기: %s", result)
         return ("opened",) if result == "ok" else ("problem", result)
 
     def _command(self, command: commands.Command) -> tuple:
@@ -161,18 +178,33 @@ class App:
             done = False
         return ("command", command, done)
 
-    def _close(self) -> tuple:
-        return ("closed", skydive.close_skydive())
+    def _close(self, why: str) -> tuple:
+        done = skydive.close_skydive()
+        log.info("Skydive 닫기 (%s): %s", why, "됨" if done else "안 됨")
+        return ("closed", done)
 
     def check_session(self) -> None:
         if self.session and not self.busy:
-            if not skydive.find_window():      # 사용자가 직접 닫음
+            if not skydive.find_window():
+                log.info("Skydive 창이 사라짐 (이 프로그램이 닫지 않음)")
                 self.session = False
                 self.refresh()
-            elif (self.cfg.auto_close_seconds and self.listener.enabled and self.mic_state == "ready"
-                  and time.monotonic() - self.last_voice > self.cfg.auto_close_seconds):
-                self._run(self._close)
+            elif self.cfg.auto_close_seconds and self.listener.enabled and self.mic_state == "ready":
+                self._check_idle()
         self.root.after(1000, self.check_session)
+
+    def _check_idle(self) -> None:
+        """말도 없고 마우스와 키보드도 멈춰 있을 때 닫는다. Skydive가 일할 때는 마우스와 키보드가 움직인다."""
+        limit, quiet = self.cfg.auto_close_seconds, time.monotonic() - self.last_voice
+        left = min(limit - min(quiet, skydive.idle_seconds()), max(limit, LONGEST_QUIET) - quiet)
+        if left <= 0:
+            self._run(lambda: self._close("말과 움직임 없음"))
+        elif left > WARN_BEFORE:
+            self.warned = False
+        elif not self.warned:
+            self.warned = True
+            self.beep(660)
+            self.notify(f"{WARN_BEFORE}초 뒤 Skydive를 닫습니다. 계속 쓰려면 아무 말이나 해 주세요.")
 
     # --- 설정 ---
     def microphones(self) -> list[str]:
@@ -217,6 +249,7 @@ class App:
             self.busy, self.last_action = False, time.monotonic()
             self.last_voice = self.last_action
             self.session = name == "opened" or event[1] != "no_window"
+            self.warned = False
             if name == "problem":
                 self.beep(330)
                 self.notify(PROBLEMS[event[1]])

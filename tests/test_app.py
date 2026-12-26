@@ -157,11 +157,94 @@ def test_command_dialog(app, monkeypatch, tmp_path):
     assert saved.command_name == "비서야" and saved.commands[count].say == "새 탭 만들어"
 
 
+def test_auto_close_waits_while_working(app, monkeypatch):
+    """0.2.0에서는 Skydive가 일하는 중에도 1분 뒤에 닫혔다."""
+    from skydive_wake_ko import app as mod
+
+    clock, moved, closed, told = [10000.0], [0.0], [], []
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(skydive, "idle_seconds", lambda: clock[0] - moved[0])
+    monkeypatch.setattr(app, "_run", lambda job: closed.append(clock[0]))
+    monkeypatch.setattr(app, "notify", told.append)
+    app.cfg.auto_close_seconds, app.last_voice = 300, clock[0]
+
+    def passing(seconds, working):
+        for _ in range(seconds):
+            clock[0] += 1
+            if working:
+                moved[0] = clock[0]
+            app._check_idle()
+
+    passing(900, working=True)
+    assert not closed and not told
+    passing(284, working=False)
+    assert not closed and not told
+    passing(2, working=False)
+    assert not closed and len(told) == 1          # 닫기 전에 한 번 알린다
+    app.last_voice = clock[0]                       # 말하면 처음부터 다시 센다
+    passing(280, working=False)
+    assert not closed and len(told) == 1
+    passing(20, working=False)
+    assert closed and len(told) == 2
+    closed.clear()
+    app.last_voice = clock[0]
+    passing(1799, working=True)
+    assert not closed
+    passing(1, working=True)                        # 켜 둔 채 잊은 경우
+    assert closed
+
+
+def test_hints_are_told_once(app, monkeypatch):
+    told, done = [], []
+    monkeypatch.setattr(app, "notify", told.append)
+    monkeypatch.setattr(skydive, "run_command", lambda kind, value: done.append(value) or True)
+    app.on_heard("다른 창 보여줘")
+    app.on_heard("다른 창 보여줘")
+    assert len(told) == 1 and "코비야 다른 창 보여줘" in told[0] and not done
+    app.session = True
+    app.on_heard("코비야 다른 창 보여줘")
+    app.on_heard("코비야 다른 창 보여줘")
+    assert len(told) == 2 and "쉽니다" in told[1] and not done
+    app.session, app.cfg.commands_bare = False, True
+    app.on_heard("다른 창 보여줘")
+    assert pump(app, lambda: not app.busy) and done == ["alt+tab"]
+
+
+def test_name_for_phrase_without_spaces(app, monkeypatch, tmp_path):
+    """0.2.0에서 '코비야일하자'로 저장하면 어떤 명령도 되지 않았다."""
+    from skydive_wake_ko import ui
+
+    said = []
+    monkeypatch.setattr(ui.messagebox, "showwarning", lambda _t, text, **_k: said.append(text))
+    app.open_settings()
+    s = app.settings
+    s.phrase.set("코비야일하자")
+    assert s.commands.name.get() == "코비야"
+    app.on_heard("다른 창 보여줘")
+    assert "이름을 먼저 불러 주세요: \"코비야 다른 창 보여줘\"" in s.heard.get()
+    app.memory.clear()
+    app.on_heard("코비야 다른 창 보여줘")
+    assert "명령 실행: 다른 창 보여줘" in s.heard.get()
+    s.phrase.set("헤이스카이")                     # 이름을 짐작할 수 없으면 물어본다
+    assert s.commands.name.get() == ""
+    s.save()
+    assert "이름" in said[-1] and app.settings is s
+    s.commands.name.set("헤이스카이")
+    s.save()
+    assert "구별할 수 없습니다" in said[-1] and app.settings is s
+    s.commands.name.set("헤이")
+    s.commands.bare.set(True)
+    s.save()
+    saved = config.load(tmp_path / "config.json")
+    assert saved.called == "헤이" and saved.commands_bare and app.settings is None
+
+
 @pytest.mark.parametrize("percent", [100, 150])
 def test_settings_fit_on_small_laptop(app, percent):
     """1920x1080에 배율 150%면 쓸 수 있는 높이가 약 670이다. 제목 줄을 빼고도 저장 버튼이 보여야 한다."""
     app.root.tk.call("tk", "scaling", 96 * percent / 100 / 72)
     app.open_settings()
+    app.on_heard("다른 창 보여줘")                # 이유까지 두 줄로 나올 때
     app.root.update()
     win = app.settings.win
     scale = win.winfo_fpixels("1i") / 96
@@ -189,6 +272,33 @@ def test_real_keys_and_mouse(app, tmp_path):
         assert not any(ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B))
     finally:
         target.kill()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="윈도우 전용")
+def test_real_window_shortcuts(app, tmp_path):
+    """창 바꾸기와 바탕화면 보기가 실제로 맨 앞 창을 바꾸는지 확인한다."""
+    import ctypes
+
+    def front():
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetWindowTextW(ctypes.windll.user32.GetForegroundWindow(), buf, 256)
+        return buf.value
+
+    targets = []
+    try:
+        for name in ("WindowA", "WindowB"):
+            log = tmp_path / f"{name}.txt"
+            log.write_text("")
+            targets.append(subprocess.Popen([sys.executable, str(HERE / "fake_skydive.py"), str(log), name]))
+            assert pump(app, lambda: front() == name), front()
+        app.on_heard("코비야 다른 창 보여줘")
+        assert pump(app, lambda: front() == "WindowA", 6), front()
+        assert skydive.idle_seconds() < 6            # 대신 누른 키도 움직임으로 센다
+        app.on_heard("코비야 바탕화면 보여줘")
+        assert pump(app, lambda: front() not in ("WindowA", "WindowB"), 6), front()
+    finally:
+        for t in targets:
+            t.kill()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="윈도우 전용")
